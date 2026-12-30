@@ -3,18 +3,19 @@
 //!
 //! Empirically verified command shape (see docs/design.md):
 //! cargo rustdoc -p name@version --lib -- -Zunstable-options --output-format json
-//! Artifacts appear at <target-dir>/doc/<crate-name>.json; two versions of
-//! the same crate overwrite each other there, so artifacts are copied to a
-//! version-named cache location immediately after each generation.
+//! Artifacts from one invocation are copied before the next package can
+//! overwrite a same-name crate's output. Each provider run has its own
+//! scratch target directory.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cargo_metadata::{Package, TargetKind};
 use knowledge_core::PackageIdentity;
+use serde::Deserialize;
 use tracing::{info, info_span};
 
-use crate::cargo::CargoUniverse;
+use crate::cargo::{CargoRun, CargoUniverse};
 use crate::error::IndexError;
 
 /// A rustdoc JSON artifact for one resolved package.
@@ -29,6 +30,7 @@ pub struct RustdocArtifact {
 /// Result of a generation run over a set of packages.
 #[derive(Debug, Default)]
 pub struct GeneratedRustdocs {
+    /// Generated paths remain valid for the lifetime of this result.
     pub artifacts: Vec<RustdocArtifact>,
     /// (package spec, reason) for every package where generation was
     /// attempted and failed.
@@ -36,6 +38,15 @@ pub struct GeneratedRustdocs {
     /// Packages that structurally cannot have rustdoc JSON (e.g. binary-only
     /// crates). Benign: they may still have README documentation.
     pub unsupported: Vec<String>,
+    scratch: Option<tempfile::TempDir>,
+}
+
+impl GeneratedRustdocs {
+    pub(crate) fn is_temporary_source(&self, path: &Path) -> bool {
+        self.scratch
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir.path()))
+    }
 }
 
 /// Generates or locates rustdoc JSON artifacts for packages.
@@ -56,18 +67,10 @@ pub trait RustdocProvider {
 /// Generates rustdoc JSON by invoking cargo (nightly toolchain required;
 /// rustdoc JSON output is an unstable rustdoc feature).
 pub struct GeneratedRustdocProvider {
-    manifest_path: PathBuf,
-    workspace_root: PathBuf,
-    target_directory: PathBuf,
-    /// Versioned artifact cache dir, e.g. <index>/cache/rustdoc.
+    run: CargoRun,
+    workspace_manifest: PathBuf,
+    /// Scratch parent, e.g. <index>/cache/rustdoc.
     artifact_dir: PathBuf,
-    /// Toolchain passed to cargo (e.g. "nightly"); None = plain cargo.
-    toolchain: Option<String>,
-    /// Cargo binary resolved once at construction via
-    /// [`crate::cargo::resolve_cargo`] (explicit `--cargo` beats
-    /// $`RUST_KNOWLEDGE_CARGO`, which beats cargo on $PATH); None means
-    /// plain `cargo` from $PATH.
-    cargo: Option<String>,
 }
 
 impl GeneratedRustdocProvider {
@@ -100,50 +103,94 @@ impl GeneratedRustdocProvider {
         cargo: Option<&Path>,
         env_cargo: Option<String>,
     ) -> Self {
-        GeneratedRustdocProvider {
-            manifest_path: universe.workspace_root().join("Cargo.toml"),
-            workspace_root: universe.workspace_root().to_path_buf(),
-            target_directory: universe.target_directory().to_path_buf(),
+        let mut run = universe.cargo_run.clone().unwrap_or_else(|| CargoRun {
+            manifest_path: Some(universe.workspace_root().join("Cargo.toml")),
+            cwd: universe.workspace_root().to_path_buf(),
+            cargo: None,
+            toolchain: None,
+        });
+        run.cargo = crate::cargo::resolve_cargo(cargo, env_cargo);
+        run.toolchain = toolchain;
+        Self {
+            run,
+            workspace_manifest: universe.workspace_root().join("Cargo.toml"),
             artifact_dir,
-            toolchain,
-            cargo: crate::cargo::resolve_cargo(cargo, env_cargo),
         }
     }
 
-    /// The cargo invocation prefix. An explicit cargo binary (resolved by
-    /// the constructor from --cargo or $`RUST_KNOWLEDGE_CARGO`) replaces
-    /// the PATH lookup (and suppresses the +toolchain argument: the
-    /// caller controls the toolchain, including the rustdoc on PATH).
-    fn cargo_argv(&self) -> Vec<String> {
-        match &self.cargo {
-            Some(cargo) => vec![cargo.clone()],
-            None => match &self.toolchain {
-                Some(t) => vec!["cargo".into(), format!("+{t}")],
-                None => vec!["cargo".into()],
+    /// Reuse the exact Cargo invocation settings that resolved the workspace.
+    #[must_use]
+    pub fn for_universe(universe: &CargoUniverse, artifact_dir: PathBuf) -> Self {
+        match &universe.cargo_run {
+            Some(run) => Self {
+                run: run.clone(),
+                workspace_manifest: universe.workspace_root().join("Cargo.toml"),
+                artifact_dir,
             },
+            None => Self::new(universe, artifact_dir, None, None),
         }
     }
 
-    fn command(&self, args: &[String]) -> Command {
-        let prefix = self.cargo_argv();
-        let mut cmd = Command::new(prefix.first().expect("cargo argv is never empty"));
-        for arg in prefix.iter().skip(1) {
-            cmd.arg(arg);
-        }
-        for arg in args {
-            cmd.arg(arg);
-        }
-        cmd.current_dir(&self.workspace_root);
-        cmd
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
+        &self.workspace_manifest
     }
 
     fn query_cargo_version(&self) -> Option<String> {
-        self.command(&["--version".into()])
+        self.run
+            .command()
+            .arg("--version")
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     }
+
+    fn rustdoc_command(&self, pkg: &Package, target_dir: &Path, member: bool) -> Command {
+        let mut command = self.run.command();
+        command
+            .args([
+                "rustdoc",
+                "--locked",
+                "-p",
+                &pkg.id.repr,
+                "--lib",
+                "--target-dir",
+            ])
+            .arg(target_dir);
+        self.run.manifest_arg(&mut command);
+        if member {
+            command.arg("--all-features");
+        }
+        command
+    }
+}
+
+#[derive(Deserialize)]
+struct DocUnitGraph {
+    units: Vec<DocUnit>,
+    roots: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct DocUnit {
+    pkg_id: cargo_metadata::PackageId,
+    platform: Option<String>,
+}
+
+fn run_rustdoc(command: &mut Command) -> Result<std::process::Output, IndexError> {
+    command.output().map_err(|e| IndexError::RustdocSpawn {
+        command: format!("{command:?}"),
+        cause: e.to_string(),
+    })
+}
+
+fn cargo_failure(output: &std::process::Output) -> String {
+    format!(
+        "cargo rustdoc failed ({}); stderr: {}",
+        output.status,
+        stderr_tail(&output.stderr, 4000)
+    )
 }
 
 impl RustdocProvider for GeneratedRustdocProvider {
@@ -154,87 +201,111 @@ impl RustdocProvider for GeneratedRustdocProvider {
     ) -> Result<GeneratedRustdocs, IndexError> {
         let span = info_span!("rustdoc_generation");
         let _enter = span.enter();
+        if packages.is_empty() {
+            return Ok(GeneratedRustdocs::default());
+        }
         std::fs::create_dir_all(&self.artifact_dir)
             .map_err(|e| IndexError::io(&self.artifact_dir, e))?;
+        let artifact_dir = std::fs::canonicalize(&self.artifact_dir)
+            .map_err(|e| IndexError::io(&self.artifact_dir, e))?;
+        let scratch =
+            tempfile::tempdir_in(&artifact_dir).map_err(|e| IndexError::io(&artifact_dir, e))?;
+        let scratch_path = scratch.path();
+        let target_dir = scratch_path.join("target");
 
         let cargo_version = self.query_cargo_version();
         let mut out = GeneratedRustdocs::default();
 
         for pkg in packages {
-            let identity = universe.identity(pkg);
-            let spec = format!("{}@{}", pkg.name, pkg.version);
-
+            let spec = &pkg.id.repr;
             let Some(lib_name) = lib_crate_name(pkg) else {
                 out.unsupported.push(spec.clone());
                 continue;
             };
 
-            let args: Vec<String> = [
-                "rustdoc",
-                "-p",
-                &spec,
-                "--lib",
-                "--",
-                "-Zunstable-options",
-                "--output-format",
-                "json",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect();
-            let display_cmd = format!(
-                "{} rustdoc -p {spec} --lib -- -Zunstable-options --output-format json",
-                self.cargo_argv().join(" ")
-            );
-            let output = self
-                .command(&args)
-                .output()
-                .map_err(|e| IndexError::RustdocSpawn {
-                    command: display_cmd,
-                    cause: e.to_string(),
-                })?;
-            if !output.status.success() {
-                out.skipped.push((
-                    spec.clone(),
-                    format!(
-                        "cargo rustdoc failed ({}); stderr: {}",
-                        output.status.code().unwrap_or(-1),
-                        stderr_tail(&output.stderr, 4000)
-                    ),
-                ));
-                continue;
+            let member = universe.is_workspace_member(&pkg.id);
+            match self.generate_package(pkg, member, &target_dir, &lib_name) {
+                Ok(src) => {
+                    let dest = scratch_path.join(format!("{}.json", out.artifacts.len()));
+                    std::fs::rename(&src, &dest).map_err(|e| IndexError::io(&src, e))?;
+                    info!(package = %spec, artifact = %dest.display(), "generated rustdoc JSON");
+                    out.artifacts.push(RustdocArtifact {
+                        package: universe.identity(pkg),
+                        path: dest,
+                        cargo_version: cargo_version.clone(),
+                    });
+                }
+                Err(IndexError::RustdocFailed { spec, reason }) => out.skipped.push((spec, reason)),
+                Err(error) => return Err(error),
             }
-
-            // Move the artifact out of target/doc before the next package:
-            // same-name crates at different versions collide there.
-            let src = self
-                .target_directory
-                .join("doc")
-                .join(format!("{lib_name}.json"));
-            if !src.is_file() {
-                out.skipped.push((
-                    spec.clone(),
-                    format!(
-                        "rustdoc JSON not produced at {}; this may be a toolchain without rustdoc JSON support",
-                        src.display()
-                    ),
-                ));
-                continue;
-            }
-            let dest = self
-                .artifact_dir
-                .join(format!("{}-{}.json", pkg.name, pkg.version));
-            std::fs::copy(&src, &dest).map_err(|e| IndexError::io(&dest, e))?;
-
-            info!(package = %spec, artifact = %dest.display(), "generated rustdoc JSON");
-            out.artifacts.push(RustdocArtifact {
-                package: identity,
-                path: dest,
-                cargo_version: cargo_version.clone(),
-            });
         }
+        out.scratch = Some(scratch);
 
         Ok(out)
+    }
+}
+
+impl GeneratedRustdocProvider {
+    fn generate_package(
+        &self,
+        pkg: &Package,
+        member: bool,
+        target_dir: &Path,
+        lib_name: &str,
+    ) -> Result<PathBuf, IndexError> {
+        let failed = |reason| IndexError::RustdocFailed {
+            spec: pkg.id.repr.clone(),
+            reason,
+        };
+        // Use Cargo's actual doc unit. Metadata's package-level feature
+        // list may combine incompatible dev, host and library contexts.
+        let plan = run_rustdoc(self.rustdoc_command(pkg, target_dir, member).args([
+            "-Z",
+            "unstable-options",
+            "--unit-graph",
+        ]))?;
+        if !plan.status.success() {
+            return Err(failed(cargo_failure(&plan)));
+        }
+        let graph: DocUnitGraph = serde_json::from_slice(&plan.stdout)
+            .map_err(|error| failed(format!("invalid Cargo rustdoc unit graph: {error}")))?;
+        let [root] = graph.roots.as_slice() else {
+            return Err(failed(
+                "expected a single rustdoc target in the Cargo unit graph".into(),
+            ));
+        };
+        let Some(unit) = graph.units.get(*root).filter(|unit| unit.pkg_id == pkg.id) else {
+            return Err(failed(
+                "Cargo selected a different package for rustdoc".into(),
+            ));
+        };
+        let mut doc_dir = target_dir.to_path_buf();
+        if let Some(platform) = &unit.platform {
+            let Some(target) = Path::new(platform)
+                .file_name()
+                .and_then(|name| name.to_str())
+            else {
+                return Err(failed(format!("invalid Cargo target {platform:?}")));
+            };
+            doc_dir.push(target.strip_suffix(".json").unwrap_or(target));
+        }
+        let src = doc_dir.join("doc").join(format!("{lib_name}.json"));
+        let output = run_rustdoc(self.rustdoc_command(pkg, target_dir, member).args([
+            "--",
+            "-Zunstable-options",
+            "--output-format",
+            "json",
+        ]))?;
+        if !output.status.success() {
+            return Err(failed(cargo_failure(&output)));
+        }
+        if !src.is_file() {
+            return Err(failed(format!(
+                "rustdoc JSON not produced at {}",
+                src.display()
+            )));
+        }
+        Ok(src)
     }
 }
 
@@ -299,15 +370,6 @@ fn stderr_tail(stderr: &[u8], max: usize) -> String {
     }
 }
 
-// manifest_path is retained for diagnostics in future work; keep the field
-// exercised to avoid dead-code warnings.
-impl GeneratedRustdocProvider {
-    #[must_use]
-    pub fn manifest_path(&self) -> &Path {
-        &self.manifest_path
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -351,8 +413,8 @@ mod tests {
             Some("/from-env".to_string()),
         );
         assert_eq!(
-            provider.cargo_argv(),
-            vec!["/opt/cargo".to_string()],
+            provider.run.command().get_program(),
+            "/opt/cargo",
             "an explicit cargo binary replaces the PATH lookup and the \
              +toolchain argument (the caller controls the toolchain)"
         );
@@ -363,11 +425,12 @@ mod tests {
         let artifacts = tempfile::tempdir().expect("tempdir for rustdoc artifacts");
         let with_toolchain = provider(&artifacts, None, Some("nightly".to_string()), None);
         assert_eq!(
-            with_toolchain.cargo_argv(),
-            vec!["cargo".to_string(), "+nightly".to_string()]
+            with_toolchain.run.command().get_args().collect::<Vec<_>>(),
+            vec!["+nightly"]
         );
         let plain = provider(&artifacts, None, None, None);
-        assert_eq!(plain.cargo_argv(), vec!["cargo".to_string()]);
+        assert_eq!(plain.run.command().get_program(), "cargo");
+        assert_eq!(plain.run.command().get_args().count(), 0);
     }
 
     /// Pins the constructor's cargo resolution — the wiring
@@ -387,13 +450,13 @@ mod tests {
             Some("/from-env".to_string()),
         );
         assert_eq!(
-            explicit.cargo.as_deref(),
+            explicit.run.cargo.as_deref(),
             Some("/explicit-cargo"),
             "an explicit --cargo must beat $RUST_KNOWLEDGE_CARGO at construction"
         );
         let via_env = provider(&artifacts, None, None, Some("/from-env".to_string()));
         assert_eq!(
-            via_env.cargo.as_deref(),
+            via_env.run.cargo.as_deref(),
             Some("/from-env"),
             "the env var must fill the gap when no explicit cargo was given"
         );

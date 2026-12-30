@@ -6,16 +6,17 @@
 //! Derive-generated/synthetic impls and impls of foreign traits are skipped
 //! as compiler noise; trait items and local-trait impl methods are kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use knowledge_core::{DocumentId, KnowledgeDocument, PackageIdentity, SourceKind, SourceSpan};
 use rustdoc_types::{Crate, Id, Item, ItemEnum, Visibility};
-use serde::Deserialize as _;
+use serde::{Deserialize as _, Serialize};
+use serde_json::Value;
 use tracing::{debug, info, info_span};
 
 use crate::error::IndexError;
-use crate::rustdoc::render::{render_function, render_type};
+use crate::rustdoc::render::render_function;
 
 /// Result of normalizing one rustdoc artifact.
 pub struct RustdocNormalized {
@@ -84,33 +85,29 @@ pub fn normalize(
         krate: &parsed,
         package,
         workspace_root,
-        local_paths: HashMap::new(),
+        active: HashSet::new(),
+        emitted: HashSet::new(),
         docs: Vec::new(),
     };
-    let root_path = crate_name_for(package);
+    let root_path = parsed
+        .index
+        .get(&parsed.root)
+        .and_then(|item| item.name.clone())
+        .unwrap_or_else(|| package.name.replace('-', "_"));
     walker.walk_item(parsed.root, &root_path, Context::Root);
 
+    let documents = walker.finish();
     info!(
-        documents = walker.docs.len(),
+        documents = documents.len(),
         format_version = got,
         "normalized rustdoc artifact"
     );
 
     Ok(RustdocNormalized {
         format_version: got,
-        documents: walker.docs,
+        documents,
         warnings,
     })
-}
-
-/// The symbol-path prefix for a package: its lib target name is not always
-/// the package name (dashes become underscores); rustdoc gives the root
-/// item that name, so fall back to the normalized package name when the
-/// root item is nameless.
-fn crate_name_for(package: &PackageIdentity) -> String {
-    // rustdoc names the root module after the crate; package names with
-    // dashes are already underscored in crate names.
-    package.name.replace('-', "_")
 }
 
 /// Scans the flat top-level "`format_version`" number out of the raw JSON
@@ -157,30 +154,79 @@ fn parse_crate(raw: &str) -> Result<Crate, String> {
 }
 
 /// Where an item sits, driving inclusion policy.
-#[derive(Clone, Copy, PartialEq)]
-enum Context {
+#[derive(Clone, Copy)]
+enum Context<'a, 'path> {
     /// Module tree: only public items count.
     Module,
     /// Inside a trait declaration: items are API even though rustdoc marks
     /// them with default visibility.
     Trait,
-    /// Inside an impl of a local trait: same as trait items.
-    LocalImpl,
+    /// Inherent methods must still be public.
+    InherentImpl(&'a rustdoc_types::Impl),
+    /// Trait methods inherit their visibility from the trait.
+    TraitImpl {
+        implementation: &'a rustdoc_types::Impl,
+        trait_path: &'path str,
+    },
     /// The crate root module itself.
     Root,
+}
+
+impl Context<'_, '_> {
+    fn requires_public(self) -> bool {
+        matches!(self, Self::Module | Self::InherentImpl(_))
+    }
+}
+
+fn structural_key(krate: &Crate, value: impl Serialize) -> String {
+    fn resolve_paths(krate: &Crate, value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(id) = fields.remove("id")
+                    && let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok())
+                    && let Some(summary) = krate.paths.get(&Id(id))
+                {
+                    fields.insert("path".into(), Value::String(summary.path.join("::")));
+                }
+                for value in fields.values_mut() {
+                    resolve_paths(krate, value);
+                }
+            }
+            Value::Array(items) => {
+                for value in items {
+                    resolve_paths(krate, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Preserve all qualifiers and type arguments, while eliminating rustdoc's
+    // artifact-local numeric IDs.
+    let mut value = serde_json::to_value(value).expect("rustdoc types serialize to JSON");
+    resolve_paths(krate, &mut value);
+    value.to_string()
 }
 
 struct Walker<'a> {
     krate: &'a Crate,
     package: &'a PackageIdentity,
     workspace_root: &'a Path,
-    /// Local item id -> qualified symbol path.
-    local_paths: HashMap<Id, String>,
-    docs: Vec<KnowledgeDocument>,
+    active: HashSet<Id>,
+    emitted: HashSet<(Id, DocumentId)>,
+    docs: Vec<(KnowledgeDocument, Option<&'a rustdoc_types::Impl>)>,
 }
 
-impl Walker<'_> {
-    fn walk_item(&mut self, id: Id, path: &str, ctx: Context) {
+impl<'a> Walker<'a> {
+    fn walk_item(&mut self, id: Id, path: &str, ctx: Context<'a, '_>) {
+        // A re-export may point back to a module on the current path.
+        if self.active.insert(id) {
+            self.walk_item_inner(id, path, ctx);
+            self.active.remove(&id);
+        }
+    }
+
+    fn walk_item_inner(&mut self, id: Id, path: &str, ctx: Context<'a, '_>) {
         let Some(item) = self.krate.index.get(&id) else {
             return;
         };
@@ -190,7 +236,7 @@ impl Walker<'_> {
 
         match &item.inner {
             ItemEnum::Module(m) => {
-                self.emit_module(item, path, m.is_crate);
+                self.emit_module(item, path);
                 for child in &m.items {
                     if let Some(name) = self.item_name(*child) {
                         let child_path = format!("{path}::{name}");
@@ -202,14 +248,12 @@ impl Walker<'_> {
             }
             ItemEnum::Struct(s) => {
                 self.emit_item(item, path, "struct", ctx);
-                self.local_paths.insert(id, path.to_owned());
                 for impl_id in &s.impls {
                     self.walk_impl(*impl_id, path);
                 }
             }
             ItemEnum::Enum(e) => {
                 self.emit_item(item, path, "enum", ctx);
-                self.local_paths.insert(id, path.to_owned());
                 for variant_id in &e.variants {
                     if let Some(name) = self.item_name(*variant_id) {
                         let variant_path = format!("{path}::{name}");
@@ -222,14 +266,12 @@ impl Walker<'_> {
             }
             ItemEnum::Union(u) => {
                 self.emit_item(item, path, "union", ctx);
-                self.local_paths.insert(id, path.to_owned());
                 for impl_id in &u.impls {
                     self.walk_impl(*impl_id, path);
                 }
             }
             ItemEnum::Trait(t) => {
                 self.emit_item(item, path, "trait", ctx);
-                self.local_paths.insert(id, path.to_owned());
                 for child in &t.items {
                     if let Some(name) = self.item_name(*child) {
                         let child_path = format!("{path}::{name}");
@@ -309,33 +351,30 @@ impl Walker<'_> {
         // Impl blocks of foreign traits on local types (Debug, From, ...) are
         // boilerplate for every type in existence: skip them. Inherent impls
         // and impls of local traits are the interesting ones.
-        if let Some(trait_path) = &imp.trait_
-            && !self.local_paths.contains_key(&trait_path.id)
-        {
-            return;
-        }
-        let parent = self.impl_parent(imp, owner_path);
+        let trait_path;
+        let context =
+            if let Some(trait_) = &imp.trait_ {
+                if !self.krate.index.get(&trait_.id).is_some_and(|item| {
+                    item.crate_id == 0 && matches!(item.inner, ItemEnum::Trait(_))
+                }) {
+                    return;
+                }
+                trait_path = self
+                    .symbol_path_of(trait_.id)
+                    .unwrap_or_else(|| trait_.path.clone());
+                Context::TraitImpl {
+                    implementation: imp,
+                    trait_path: &trait_path,
+                }
+            } else {
+                Context::InherentImpl(imp)
+            };
         for child in &imp.items {
             if let Some(name) = self.item_name(*child) {
-                let child_path = format!("{parent}::{name}");
-                self.walk_item(*child, &child_path, Context::LocalImpl);
+                let child_path = format!("{owner_path}::{name}");
+                self.walk_item(*child, &child_path, context);
             }
         }
-    }
-
-    /// Resolves the parent path for an impl block's items.
-    fn impl_parent(&self, imp: &rustdoc_types::Impl, owner_path: &str) -> String {
-        // A local, non-generic self type resolves to its walked path.
-        if let rustdoc_types::Type::ResolvedPath(p) = &imp.for_
-            && let Some(full) = self.local_paths.get(&p.id)
-        {
-            return full.clone();
-        }
-        let rendered = render_type(&imp.for_);
-        if !rendered.is_empty() && rendered != owner_path {
-            return rendered;
-        }
-        owner_path.to_string()
     }
 
     fn item_name(&self, id: Id) -> Option<String> {
@@ -355,31 +394,26 @@ impl Walker<'_> {
         matches!(item.visibility, Visibility::Public)
     }
 
-    fn emit_module(&mut self, item: &Item, path: &str, is_root: bool) {
+    fn emit_module(&mut self, item: &Item, path: &str) {
         // Modules without docs carry no retrieval value by themselves.
         if item.docs.as_deref().unwrap_or("").trim().is_empty() {
             return;
         }
-        let title = match (&item.name, is_root) {
-            (Some(name), _) => name.clone(),
-            (None, _) => self.package.name.clone(),
-        };
-        self.push_doc(item, path, SourceKind::RustdocModule, &title, None, None);
-    }
-
-    fn emit_item(&mut self, item: &Item, path: &str, kind: &str, ctx: Context) {
-        if !Self::is_public(item) && ctx == Context::Module {
-            return;
-        }
-        let title = item.name.clone().unwrap_or_else(|| path.to_string());
         self.push_doc(
             item,
             path,
-            SourceKind::RustdocItem,
-            &title,
-            Some(kind),
+            SourceKind::RustdocModule,
             None,
+            None,
+            Context::Root,
         );
+    }
+
+    fn emit_item(&mut self, item: &Item, path: &str, kind: &str, ctx: Context<'a, '_>) {
+        if ctx.requires_public() && !Self::is_public(item) {
+            return;
+        }
+        self.push_doc(item, path, SourceKind::RustdocItem, Some(kind), None, ctx);
     }
 
     fn emit_function(
@@ -387,21 +421,20 @@ impl Walker<'_> {
         item: &Item,
         path: &str,
         f: &rustdoc_types::Function,
-        ctx: Context,
+        ctx: Context<'a, '_>,
     ) {
-        if !Self::is_public(item) && ctx == Context::Module {
+        if ctx.requires_public() && !Self::is_public(item) {
             return;
         }
-        let title = item.name.clone().unwrap_or_else(|| path.to_string());
-        let public = Self::is_public(item) || ctx != Context::Module;
-        let signature = render_function(&title, f, public);
+        let title = path.rsplit("::").next().unwrap_or(path);
+        let signature = render_function(title, f, Self::is_public(item));
         self.push_doc(
             item,
             path,
             SourceKind::RustdocItem,
-            &title,
             Some("function"),
             Some(signature),
+            ctx,
         );
     }
 
@@ -410,10 +443,18 @@ impl Walker<'_> {
         item: &Item,
         path: &str,
         source_kind: SourceKind,
-        title: &str,
         item_kind: Option<&str>,
         signature: Option<String>,
+        context: Context<'a, '_>,
     ) {
+        let (implementation, trait_path) = match context {
+            Context::InherentImpl(implementation) => (Some(implementation), ""),
+            Context::TraitImpl {
+                implementation,
+                trait_path,
+            } => (Some(implementation), trait_path),
+            _ => (None, ""),
+        };
         let id = DocumentId::from_identity(&[
             &self.package.package_id,
             source_kind.as_str(),
@@ -421,16 +462,23 @@ impl Walker<'_> {
             "",
             "",
         ]);
+        if !self.emitted.insert((item.id, id.clone())) {
+            return;
+        }
 
-        let related = self.related_symbols(item, path);
+        let mut related = self.related_symbols(item, path);
+        if !trait_path.is_empty() && !related.iter().any(|path| path == trait_path) {
+            related.insert(0, trait_path.to_owned());
+            related.truncate(8);
+        }
 
         let (source_path, source_span) = self.resolve_span(item);
 
-        self.docs.push(KnowledgeDocument {
+        let document = KnowledgeDocument {
             id,
             package: self.package.clone(),
             source_kind,
-            title: title.to_string(),
+            title: path.rsplit("::").next().unwrap_or(path).to_owned(),
             symbol_path: Some(path.to_string()),
             item_kind: item_kind.map(std::string::ToString::to_string),
             section_path: Vec::new(),
@@ -439,32 +487,52 @@ impl Walker<'_> {
             source_span,
             related_symbols: related,
             signature,
-        });
+        };
+        self.docs.push((document, implementation));
+    }
+
+    fn finish(self) -> Vec<KnowledgeDocument> {
+        let mut counts = HashMap::new();
+        for (doc, _) in &self.docs {
+            *counts.entry(doc.id.clone()).or_insert(0) += 1;
+        }
+        self.docs
+            .into_iter()
+            .map(|(mut doc, implementation)| {
+                // Keep previously issued IDs for symbols that have one declaration.
+                if counts.get(&doc.id).is_some_and(|count| *count > 1) {
+                    let key = implementation
+                        .map(|imp| structural_key(self.krate, (&imp.for_, &imp.trait_)))
+                        .unwrap_or_default();
+                    doc.id = DocumentId::from_identity(&[
+                        &doc.package.package_id,
+                        doc.source_kind.as_str(),
+                        doc.symbol_path.as_deref().unwrap_or_default(),
+                        doc.item_kind.as_deref().unwrap_or_default(),
+                        &key,
+                    ]);
+                }
+                doc
+            })
+            .collect()
     }
 
     /// Resolves intra-doc link targets of this item to symbol paths.
     fn related_symbols(&self, item: &Item, self_path: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for target in item.links.values() {
-            if let Some(path) = self.symbol_path_of(*target)
-                && path != self_path
-                && !out.contains(&path)
-            {
-                out.push(path);
-            }
-            if out.len() >= 8 {
-                break;
-            }
-        }
+        let mut out: Vec<String> = item
+            .links
+            .values()
+            .filter_map(|target| self.symbol_path_of(*target))
+            .filter(|path| path != self_path)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(8);
         out
     }
 
-    /// Resolves an item id to a qualified path, locally first, then through
-    /// the crate's paths summary (which covers external items).
+    /// Resolves an item id through rustdoc's order-independent path summary.
     fn symbol_path_of(&self, id: Id) -> Option<String> {
-        if let Some(local) = self.local_paths.get(&id) {
-            return Some(local.clone());
-        }
         self.krate
             .paths
             .get(&id)

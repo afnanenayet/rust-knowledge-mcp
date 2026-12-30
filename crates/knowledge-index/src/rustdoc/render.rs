@@ -8,17 +8,16 @@ use rustdoc_types::{
     GenericBound, GenericParamDef, GenericParamDefKind, Path, PolyTrait, Term, Type,
 };
 
-/// Renders a concise signature for a function item, e.g.
-/// pub async fn `offload_blocking`<F, R>(work: F) -> R
 fn push_abi(out: &mut String, name: &str, unwind: bool) {
-    out.push_str("extern ");
+    out.push_str("extern \"");
     out.push_str(name);
     if unwind {
         out.push_str("-unwind");
     }
-    out.push(' ');
+    out.push_str("\" ");
 }
 
+/// Renders a concise signature for a function item.
 #[must_use]
 pub fn render_function(name: &str, f: &Function, public: bool) -> String {
     let mut out = String::new();
@@ -45,11 +44,7 @@ pub fn render_function(name: &str, f: &Function, public: bool) -> String {
         Abi::Win64 { unwind } => push_abi(&mut out, "win64", *unwind),
         Abi::SysV64 { unwind } => push_abi(&mut out, "sysv64", *unwind),
         Abi::System { unwind } => push_abi(&mut out, "system", *unwind),
-        Abi::Other(s) => {
-            out.push_str("extern ");
-            out.push_str(s);
-            out.push(' ');
-        }
+        Abi::Other(s) => push_abi(&mut out, s.trim_matches('"'), false),
     }
     out.push_str("fn ");
     out.push_str(name);
@@ -251,7 +246,9 @@ pub fn render_type(t: &Type) -> String {
         } => {
             let mut out = String::from("&");
             if let Some(l) = lifetime {
-                out.push('\'');
+                if !l.starts_with('\'') {
+                    out.push('\'');
+                }
                 out.push_str(l);
                 out.push(' ');
             }
@@ -362,7 +359,7 @@ mod tests {
     #[test]
     fn renders_borrowed_ref_and_option() {
         let ref_type = Type::BorrowedRef {
-            lifetime: Some("a".into()),
+            lifetime: Some("'a".into()),
             is_mutable: true,
             type_: Box::new(Type::Primitive("i32".into())),
         };
@@ -370,6 +367,16 @@ mod tests {
         assert_eq!(
             render_function("borrow_mut", &f, true),
             "pub fn borrow_mut(x: &'a mut i32)"
+        );
+    }
+
+    #[test]
+    fn renders_quoted_abi() {
+        let mut f = function(vec![], None);
+        f.header.abi = Abi::C { unwind: true };
+        assert_eq!(
+            render_function("run", &f, true),
+            "pub extern \"C-unwind\" fn run()"
         );
     }
 

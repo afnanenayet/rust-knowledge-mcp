@@ -6,16 +6,24 @@
 //! 3. read only promising documents,
 //! 4. open dependency source only when documentation is insufficient.
 
-use knowledge_core::{DocumentId, KnowledgeRetriever as _, SearchQuery, SourceKind, SymbolQuery};
+use std::sync::Arc;
+
+use knowledge_core::{
+    DocumentId, KnowledgeError, KnowledgeRetriever as _, SearchQuery, SourceKind, SymbolQuery,
+};
 use knowledge_index::TantivyRetriever;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
 use rmcp::schemars;
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_RETRIEVALS: usize = 4;
 
 pub struct KnowledgeServer {
-    retriever: TantivyRetriever,
+    retriever: Arc<TantivyRetriever>,
+    retrieval_slots: Arc<Semaphore>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -68,7 +76,28 @@ pub struct SymbolLookupParams {
 impl KnowledgeServer {
     #[must_use]
     pub fn new(retriever: TantivyRetriever) -> Self {
-        KnowledgeServer { retriever }
+        KnowledgeServer {
+            retriever: Arc::new(retriever),
+            retrieval_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_RETRIEVALS)),
+        }
+    }
+
+    async fn retrieve<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&TantivyRetriever) -> knowledge_core::Result<T> + Send + 'static,
+    ) -> Result<knowledge_core::Result<T>, McpError> {
+        let permit = Arc::clone(&self.retrieval_slots)
+            .acquire_owned()
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let retriever = Arc::clone(&self.retriever);
+        tokio::task::spawn_blocking(move || {
+            // A cancelled request must still hold its slot until the work stops.
+            let _permit = permit;
+            work(&retriever)
+        })
+        .await
+        .map_err(|error| McpError::internal_error(format!("retrieval task failed: {error}"), None))
     }
 
     #[tool(
@@ -89,16 +118,14 @@ impl KnowledgeServer {
             item_kinds: params.item_kinds.unwrap_or_default(),
             limit: params.limit.unwrap_or(8).clamp(1, 50),
         };
-        // Engine failures (queries that sanitize to empty, stale or corrupt
-        // indexes) are friendly error results, not protocol errors: an LLM
-        // client sending hostile input must get a readable message, exactly
-        // the way doc_read reports unknown ids.
-        let hits = match self.retriever.search(&query) {
+        let hits = match self
+            .retrieve(move |retriever| retriever.search(&query))
+            .await?
+        {
             Ok(hits) => hits,
             Err(e) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "search failed: {e}. Either the query sanitized to nothing, or \
-                     the index is stale; run rust-knowledge index."
+                    "search failed: {e}"
                 ))]));
             }
         };
@@ -140,12 +167,18 @@ impl KnowledgeServer {
                 params.id
             ))]));
         };
-        let doc = match self.retriever.get(&id) {
+        let doc = match self.retrieve(move |retriever| retriever.get(&id)).await? {
             Ok(doc) => doc,
-            Err(e) => {
+            Err(KnowledgeError::DocumentNotFound(id)) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "no document with id {id}: {e}. The index may be stale; run rust-knowledge index."
+                    "no document with id {id}. The index may be stale; run rust-knowledge index."
                 ))]));
+            }
+            Err(error) => {
+                return Err(McpError::internal_error(
+                    format!("doc read failed: {error}"),
+                    None,
+                ));
             }
         };
         let payload = serde_json::json!({
@@ -181,12 +214,14 @@ impl KnowledgeServer {
             packages: params.packages.unwrap_or_default(),
             limit: params.limit.unwrap_or(5).clamp(1, 50),
         };
-        let infos = match self.retriever.symbol_lookup(&query) {
+        let infos = match self
+            .retrieve(move |retriever| retriever.symbol_lookup(&query))
+            .await?
+        {
             Ok(infos) => infos,
             Err(e) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "symbol lookup failed: {e}. Either the symbol sanitized to \
-                     nothing, or the index is stale; run rust-knowledge index."
+                    "symbol lookup failed: {e}"
                 ))]));
             }
         };

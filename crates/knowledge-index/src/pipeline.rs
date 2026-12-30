@@ -64,25 +64,31 @@ pub fn index_workspace(
     index_dir: Option<&Path>,
     options: &IndexOptions,
 ) -> Result<IndexOutcome, IndexError> {
-    let universe = CargoUniverse::load_with(manifest_path, options.cargo.as_deref())?;
-    let index_dir = index_dir.map_or_else(
-        || default_index_dir(universe.workspace_root()),
-        Path::to_path_buf,
-    );
-
     let scope = if options.skip_rustdoc {
         RustdocScope::None
     } else {
         options.rustdoc_scope
     };
+    let generated = options.prebuilt_rustdoc.is_none() && scope != RustdocScope::None;
+    let universe = if generated {
+        CargoUniverse::load_for_rustdoc(
+            manifest_path,
+            options.cargo.as_deref(),
+            options.toolchain.as_deref(),
+        )?
+    } else {
+        CargoUniverse::load_with(manifest_path, options.cargo.as_deref())?
+    };
+    let index_dir = index_dir.map_or_else(
+        || default_index_dir(universe.workspace_root()),
+        Path::to_path_buf,
+    );
 
     let provider: Box<dyn RustdocProvider> = match &options.prebuilt_rustdoc {
         Some(dir) => Box::new(crate::rustdoc::PrebuiltRustdocProvider { dir: dir.clone() }),
-        None => Box::new(GeneratedRustdocProvider::new(
+        None => Box::new(GeneratedRustdocProvider::for_universe(
             &universe,
             index_dir.join("cache").join("rustdoc"),
-            options.toolchain.clone(),
-            options.cargo.as_deref(),
         )),
     };
 

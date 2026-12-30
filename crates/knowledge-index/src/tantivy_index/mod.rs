@@ -6,12 +6,14 @@
 pub mod retriever;
 pub mod schema;
 
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::Path;
 
 use tantivy::Index;
 
 use crate::error::IndexError;
-use crate::store::IndexMeta;
+use crate::store::{CURRENT_FILE, GENERATION_PREFIX, IndexMeta};
 pub use retriever::TantivyRetriever;
 
 /// Builds (or rebuilds) the index at `index_dir` from a corpus.
@@ -28,13 +30,23 @@ pub fn build_index(
     let span = tracing::info_span!("index_build", documents = documents.len());
     let _enter = span.enter();
 
-    std::fs::create_dir_all(index_dir).map_err(|e| IndexError::io(index_dir, e))?;
-    let tantivy_dir = IndexMeta::tantivy_dir(index_dir);
-    // A stale index would poison the new one; rebuilds start clean.
-    // (Note: tantivy's create_in_dir requires the directory to exist.)
-    if tantivy_dir.exists() {
-        std::fs::remove_dir_all(&tantivy_dir).map_err(|e| IndexError::io(&tantivy_dir, e))?;
+    let mut ids = HashSet::with_capacity(documents.len());
+    for document in documents {
+        if !ids.insert(&document.id) {
+            return Err(IndexError::Engine(format!(
+                "duplicate document id {} ({})",
+                document.id,
+                document.context()
+            )));
+        }
     }
+
+    std::fs::create_dir_all(index_dir).map_err(|e| IndexError::io(index_dir, e))?;
+    let generation = tempfile::Builder::new()
+        .prefix(GENERATION_PREFIX)
+        .tempdir_in(index_dir)
+        .map_err(|e| IndexError::io(index_dir, e))?;
+    let tantivy_dir = IndexMeta::tantivy_dir(generation.path());
     std::fs::create_dir_all(&tantivy_dir).map_err(|e| IndexError::io(&tantivy_dir, e))?;
 
     let schema = schema::build_schema();
@@ -48,8 +60,27 @@ pub fn build_index(
     writer.commit().map_err(IndexError::from)?;
     writer.wait_merging_threads().map_err(IndexError::from)?;
 
-    crate::store::write_corpus(index_dir, documents)?;
-    meta.save(&IndexMeta::meta_path(index_dir))?;
+    crate::store::write_corpus(generation.path(), documents)?;
+    meta.save(&IndexMeta::meta_path(generation.path()))?;
+
+    let current = index_dir.join(CURRENT_FILE);
+    let mut pointer =
+        tempfile::NamedTempFile::new_in(index_dir).map_err(|e| IndexError::io(index_dir, e))?;
+    let name = generation
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| IndexError::Engine("missing index generation name".into()))?;
+    writeln!(pointer, "{name}").map_err(|e| IndexError::io(&current, e))?;
+    pointer
+        .as_file()
+        .sync_all()
+        .map_err(|e| IndexError::io(&current, e))?;
+    pointer
+        .persist(&current)
+        .map_err(|e| IndexError::io(&current, e.error))?;
+    // Existing readers may still need their old generation.
+    let _published = generation.keep();
 
     tracing::info!(index_dir = %index_dir.display(), documents = documents.len(), "index built");
     Ok(())

@@ -88,7 +88,11 @@ pub fn build_corpus(
         }
     }
 
-    let generated = provider.generate(universe, &rustdoc_packages)?;
+    let generated = if rustdoc_packages.is_empty() {
+        Default::default()
+    } else {
+        provider.generate(universe, &rustdoc_packages)?
+    };
 
     if options.rustdoc_scope == RustdocScope::Workspace
         && let Some((spec, reason)) = generated.skipped.first()
@@ -117,7 +121,17 @@ pub fn build_corpus(
             report.cargo_version.clone_from(&artifact.cargo_version);
         }
         report.warnings.extend(normalized.warnings);
-        documents.extend(normalized.documents);
+        documents.extend(normalized.documents.into_iter().map(|mut doc| {
+            if doc
+                .source_path
+                .as_deref()
+                .is_some_and(|path| generated.is_temporary_source(path))
+            {
+                doc.source_path = None;
+                doc.source_span = None;
+            }
+            doc
+        }));
         report.rustdoc_packages += 1;
     }
 

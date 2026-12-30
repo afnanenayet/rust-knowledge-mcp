@@ -139,10 +139,7 @@ fn search_survives_every_payload() {
             Err(other) => unexpected.push(format!("{name}: unexpected error: {other:?}")),
         }
     }
-    assert!(
-        unexpected.is_empty(),
-        "unexpected errors: {unexpected:?}"
-    );
+    assert!(unexpected.is_empty(), "unexpected errors: {unexpected:?}");
 }
 
 #[test]
@@ -171,10 +168,7 @@ fn symbol_lookup_survives_every_payload() {
             Err(other) => unexpected.push(format!("{name}: unexpected error: {other:?}")),
         }
     }
-    assert!(
-        unexpected.is_empty(),
-        "unexpected errors: {unexpected:?}"
-    );
+    assert!(unexpected.is_empty(), "unexpected errors: {unexpected:?}");
 }
 
 #[test]
@@ -211,10 +205,7 @@ fn id_parsing_and_get_survive_every_payload() {
             },
         }
     }
-    assert!(
-        unexpected.is_empty(),
-        "unexpected errors: {unexpected:?}"
-    );
+    assert!(unexpected.is_empty(), "unexpected errors: {unexpected:?}");
 }
 
 #[test]

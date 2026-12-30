@@ -36,6 +36,13 @@ unstable): `rustup toolchain install nightly`. Indexing with
 (expensive once, then queries are cheap). The index lands in
 `<workspace>/.rust-knowledge`.
 
+Generated rustdoc uses the workspace build target and Cargo's documentation
+feature resolution. Cargo can select different features for library docs than
+it does for tests or build scripts. `--rustdoc-scope all` keeps the available
+docs and reports skipped packages. Rebuild existing indexes after upgrading
+to schema v2, and restart running MCP servers to open the new generation.
+IDs for unchanged, unambiguous symbols survive the rebuild.
+
 ## CLI
 
     rust-knowledge packages                       # the resolved universe

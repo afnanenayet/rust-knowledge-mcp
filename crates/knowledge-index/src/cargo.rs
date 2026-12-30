@@ -9,9 +9,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use cargo_metadata::{CargoOpt, Metadata, MetadataCommand, Package, PackageId};
+use cargo_metadata::{Metadata, Package, PackageId};
 use knowledge_core::PackageIdentity;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{info, info_span, warn};
 
@@ -100,6 +102,122 @@ pub(crate) fn cargo_env_value() -> Option<String> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct CargoRun {
+    pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) cargo: Option<String>,
+    pub(crate) toolchain: Option<String>,
+}
+
+impl CargoRun {
+    fn for_manifest(
+        manifest_path: Option<&Path>,
+        cargo: Option<&Path>,
+        toolchain: Option<&str>,
+    ) -> Result<Self, IndexError> {
+        let manifest_path = manifest_path
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(IndexError::cargo_metadata)?;
+        let cwd = match manifest_path.as_deref().and_then(Path::parent) {
+            Some(parent) => parent.to_path_buf(),
+            None => std::env::current_dir().map_err(IndexError::cargo_metadata)?,
+        };
+        Ok(Self {
+            manifest_path,
+            cwd,
+            cargo: resolve_cargo(cargo, cargo_env_value()),
+            toolchain: toolchain.map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(self.cargo.as_deref().unwrap_or("cargo"));
+        if self.cargo.is_none()
+            && let Some(toolchain) = &self.toolchain
+        {
+            command.arg(format!("+{toolchain}"));
+        }
+        command.current_dir(&self.cwd);
+        command
+    }
+
+    pub(crate) fn manifest_arg(&self, command: &mut Command) {
+        if let Some(manifest_path) = &self.manifest_path {
+            command.arg("--manifest-path").arg(manifest_path);
+        }
+    }
+
+    fn configured_target(&self) -> Result<Option<String>, IndexError> {
+        // Ask Cargo for its effective build configuration, including env overrides.
+        let config = self
+            .command()
+            .args([
+                "-Z",
+                "unstable-options",
+                "config",
+                "get",
+                "build.target",
+                "--format=json",
+            ])
+            .output()
+            .map_err(IndexError::cargo_metadata)?;
+        if config.status.success() {
+            let config: CargoTargetConfig =
+                serde_json::from_slice(&config.stdout).map_err(IndexError::cargo_metadata)?;
+            return match config.build.target {
+                CargoTarget::Single(target) => Ok(Some(target)),
+                CargoTarget::Multiple(targets) => match targets.as_slice() {
+                    [target] => Ok(Some(target.clone())),
+                    _ => Err(IndexError::cargo_metadata(
+                        "rustdoc indexing requires a single Cargo build target",
+                    )),
+                },
+            };
+        }
+        let stderr = String::from_utf8_lossy(&config.stderr);
+        if !stderr.contains("config value `build.target` is not set") {
+            return Err(IndexError::cargo_metadata(stderr.trim()));
+        }
+        Ok(None)
+    }
+
+    fn host_target(&self) -> Result<String, IndexError> {
+        let version = self
+            .command()
+            .arg("-vV")
+            .output()
+            .map_err(IndexError::cargo_metadata)?;
+        if !version.status.success() {
+            return Err(IndexError::cargo_metadata(
+                String::from_utf8_lossy(&version.stderr).trim(),
+            ));
+        }
+        String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+            .ok_or_else(|| IndexError::cargo_metadata("Cargo did not report its host target"))
+    }
+}
+
+#[derive(Deserialize)]
+struct CargoTargetConfig {
+    build: CargoBuildConfig,
+}
+
+#[derive(Deserialize)]
+struct CargoBuildConfig {
+    target: CargoTarget,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CargoTarget {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 /// How a package entered the resolved graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -128,6 +246,7 @@ impl Origin {
 /// The packages Cargo actually resolved for a workspace.
 pub struct CargoUniverse {
     metadata: Metadata,
+    pub(crate) cargo_run: Option<CargoRun>,
     /// Cargo's opaque package id to index into metadata.packages.
     by_id: HashMap<PackageId, usize>,
     /// Workspace member ids (`metadata.workspace_members`).
@@ -156,43 +275,60 @@ impl CargoUniverse {
         manifest_path: Option<&Path>,
         cargo: Option<&Path>,
     ) -> Result<Self, IndexError> {
+        Self::load_configured(manifest_path, cargo, None, false)
+    }
+
+    /// Resolves the workspace using the same Cargo and toolchain used for rustdoc.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo cannot resolve workspace metadata.
+    pub fn load_for_rustdoc(
+        manifest_path: Option<&Path>,
+        cargo: Option<&Path>,
+        toolchain: Option<&str>,
+    ) -> Result<Self, IndexError> {
+        Self::load_configured(manifest_path, cargo, toolchain, true)
+    }
+
+    fn load_configured(
+        manifest_path: Option<&Path>,
+        cargo: Option<&Path>,
+        toolchain: Option<&str>,
+        rustdoc: bool,
+    ) -> Result<Self, IndexError> {
         let span = info_span!("cargo_metadata");
         let _enter = span.enter();
 
-        let mut cmd = MetadataCommand::new();
-        // Escape hatch for environments where cargo is not on PATH. Shared
-        // with the rustdoc-generation spawn so both spawn paths resolve
-        // the binary identically (explicit beats env beats PATH).
-        if let Some(cargo) = resolve_cargo(cargo, cargo_env_value()) {
-            cmd.cargo_path(cargo);
+        let run = CargoRun::for_manifest(manifest_path, cargo, toolchain)?;
+        let mut command = run.command();
+        command.args(["metadata", "--format-version", "1", "--all-features"]);
+        run.manifest_arg(&mut command);
+        if rustdoc {
+            let host = run.host_target()?;
+            if let Some(target) = run.configured_target()?.filter(|target| *target != host) {
+                command.arg("--filter-platform").arg(target);
+            }
+            // Build scripts and proc macros still run on the host.
+            command.arg("--filter-platform").arg(host);
         }
-        if let Some(path) = manifest_path {
-            cmd.manifest_path(path);
+        let output = command.output().map_err(IndexError::cargo_metadata)?;
+        if !output.status.success() {
+            return Err(IndexError::cargo_metadata(
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ));
         }
-        // Resolve the full dependency graph with all features unified.
-        cmd.features(CargoOpt::AllFeatures);
-
-        let metadata = cmd.exec().map_err(IndexError::cargo_metadata)?;
-
-        let by_id = metadata
-            .packages
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.id.clone(), i))
-            .collect();
-        let member_ids = metadata.workspace_members.clone();
+        let metadata =
+            serde_json::from_slice(&output.stdout).map_err(IndexError::cargo_metadata)?;
+        let universe = Self::from_metadata(metadata, Some(run));
 
         info!(
-            packages = metadata.packages.len(),
-            workspace_members = member_ids.len(),
+            packages = universe.package_count(),
+            workspace_members = universe.member_ids.len(),
             "resolved cargo universe"
         );
 
-        Ok(CargoUniverse {
-            metadata,
-            by_id,
-            member_ids,
-        })
+        Ok(universe)
     }
 
     /// Parses an existing cargo metadata JSON blob (format version 1).
@@ -203,6 +339,10 @@ impl CargoUniverse {
     /// Returns an error when `json` is not valid Cargo metadata.
     pub fn from_metadata_json(json: &str) -> Result<Self, IndexError> {
         let metadata: Metadata = serde_json::from_str(json).map_err(IndexError::cargo_metadata)?;
+        Ok(Self::from_metadata(metadata, None))
+    }
+
+    fn from_metadata(metadata: Metadata, cargo_run: Option<CargoRun>) -> Self {
         let by_id = metadata
             .packages
             .iter()
@@ -210,11 +350,12 @@ impl CargoUniverse {
             .map(|(i, p)| (p.id.clone(), i))
             .collect();
         let member_ids = metadata.workspace_members.clone();
-        Ok(CargoUniverse {
+        CargoUniverse {
             metadata,
+            cargo_run,
             by_id,
             member_ids,
-        })
+        }
     }
 
     /// All resolved packages.
