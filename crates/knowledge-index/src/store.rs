@@ -1,13 +1,9 @@
 //! Persistent index layout and metadata.
 //!
 //! <index-dir>/
-//! ├── index-meta.json      provenance & fingerprint (see `IndexMeta`)
-//! ├── tantivy/             the lexical index
-//! ├── corpus.jsonl         normalized documents (inspectability)
-//! └── cache/rustdoc/       versioned rustdoc JSON artifacts
-//!
-//! The layout is deliberately simple so that incremental indexing can later
-//! replace "rebuild everything" without another format migration.
+//! ├── current              name of the published generation
+//! ├── generation-*/        immutable metadata, Tantivy index, and corpus
+//! └── cache/rustdoc/       scratch space for rustdoc JSON artifacts
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +15,32 @@ use crate::tantivy_index::schema::INDEX_SCHEMA_VERSION;
 pub const META_FILE: &str = "index-meta.json";
 pub const CORPUS_FILE: &str = "corpus.jsonl";
 pub const TANTIVY_DIR: &str = "tantivy";
+pub(crate) const CURRENT_FILE: &str = "current";
+pub(crate) const GENERATION_PREFIX: &str = "generation-";
+
+/// Resolve the publication pointer once so all reads use the same generation.
+pub(crate) fn active_generation(index_dir: &Path) -> Result<PathBuf, IndexError> {
+    let pointer = index_dir.join(CURRENT_FILE);
+    let generation = match std::fs::read_to_string(&pointer) {
+        Ok(generation) => generation,
+        // Legacy indexes still reach the usual schema version diagnostic.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(index_dir.to_path_buf()),
+        Err(e) => return Err(IndexError::io(&pointer, e)),
+    };
+    let generation = generation.trim_end_matches('\n');
+    let valid = generation
+        .strip_prefix(GENERATION_PREFIX)
+        .is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if !valid {
+        return Err(IndexError::Engine(format!(
+            "invalid index generation in {}",
+            pointer.display()
+        )));
+    }
+    Ok(index_dir.join(generation))
+}
 
 /// Everything needed to determine what built an index and whether the index
 /// is still valid for the current workspace state.
@@ -137,7 +159,13 @@ pub fn write_corpus(
 ///
 /// Returns an error when the corpus file cannot be read or a line is invalid.
 pub fn read_corpus(index_dir: &Path) -> Result<Vec<knowledge_core::KnowledgeDocument>, IndexError> {
-    let path = IndexMeta::corpus_path(index_dir);
+    read_generation_corpus(&active_generation(index_dir)?)
+}
+
+pub(crate) fn read_generation_corpus(
+    generation: &Path,
+) -> Result<Vec<knowledge_core::KnowledgeDocument>, IndexError> {
+    let path = IndexMeta::corpus_path(generation);
     let raw = std::fs::read_to_string(&path).map_err(|e| IndexError::io(&path, e))?;
     let mut docs = Vec::new();
     for (n, line) in raw.lines().enumerate() {

@@ -1,7 +1,7 @@
 //! The Tantivy-backed [`KnowledgeRetriever`].
 //!
 //! Query construction, in one place:
-//! * free text: `QueryParser` over boosted fields (`symbol_path` 10, title 5,
+//! * free text: literal terms over boosted fields (`symbol_path` 10, title 5,
 //!   signature 3, `section_text` 3, `package_name` 2.5, `related_text` 1.5, body 1);
 //! * identifier-shaped tokens (CamelCase, `snake_case`, `::-paths`) additionally
 //!   produce raw term queries on `symbol_exact` (boost 30) and `symbol_last`
@@ -9,6 +9,7 @@
 //! * filters (packages, source kinds, item kinds) are `BooleanQuery` MUST
 //!   clauses; no Tantivy query syntax is ever exposed to callers.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use knowledge_core::{
@@ -16,9 +17,10 @@ use knowledge_core::{
     SearchQuery, SourceKind, SymbolInfo, SymbolQuery,
 };
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, QueryParser, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::TokenStream as _;
 use tantivy::{Index, TantivyDocument, Term};
 use tracing::{info, info_span};
 
@@ -34,7 +36,7 @@ pub struct TantivyRetriever {
     reader: tantivy::IndexReader,
     fields: IndexFields,
     meta: IndexMeta,
-    index_dir: PathBuf,
+    generation: PathBuf,
 }
 
 impl TantivyRetriever {
@@ -45,7 +47,9 @@ impl TantivyRetriever {
     /// Returns an error when metadata or the Tantivy index is missing,
     /// malformed, or cannot be opened.
     pub fn open(index_dir: &Path) -> Result<Self> {
-        let meta_path = IndexMeta::meta_path(index_dir);
+        let generation =
+            crate::store::active_generation(index_dir).map_err(KnowledgeError::engine)?;
+        let meta_path = IndexMeta::meta_path(&generation);
         let meta = IndexMeta::load(&meta_path).map_err(|e| match e {
             IndexError::Knowledge(k) => k,
             other => KnowledgeError::Engine(other.to_string()),
@@ -57,7 +61,7 @@ impl TantivyRetriever {
                 supported: INDEX_SCHEMA_VERSION,
             });
         }
-        let tantivy_dir = IndexMeta::tantivy_dir(index_dir);
+        let tantivy_dir = IndexMeta::tantivy_dir(&generation);
         let index = Index::open_in_dir(&tantivy_dir).map_err(|e| {
             KnowledgeError::Engine(format!("open index at {}: {e}", tantivy_dir.display()))
         })?;
@@ -75,7 +79,7 @@ impl TantivyRetriever {
             reader,
             fields,
             meta,
-            index_dir: index_dir.to_path_buf(),
+            generation,
         })
     }
 
@@ -90,7 +94,7 @@ impl TantivyRetriever {
     ///
     /// Returns an error when the stored corpus cannot be read or decoded.
     pub fn read_corpus(&self) -> Result<Vec<KnowledgeDocument>> {
-        crate::store::read_corpus(&self.index_dir)
+        crate::store::read_generation_corpus(&self.generation)
             .map_err(|e| KnowledgeError::Engine(e.to_string()))
     }
 
@@ -98,20 +102,39 @@ impl TantivyRetriever {
         self.reader.searcher()
     }
 
-    fn query_parser(&self, fields: &[Field]) -> QueryParser {
-        let mut parser = QueryParser::for_index(&self.index, fields.to_vec());
-        for (field, boost) in [
-            (self.fields.symbol_path, 10.0),
-            (self.fields.title, 5.0),
-            (self.fields.signature, 3.0),
-            (self.fields.section_text, 3.0),
-            (self.fields.package_name, 2.5),
-            (self.fields.related_text, 1.5),
-            (self.fields.body, 1.0),
-        ] {
-            parser.set_field_boost(field, boost);
+    fn literal_clauses(
+        &self,
+        text: &str,
+        field: Field,
+        boost: f32,
+    ) -> Vec<(Occur, Box<dyn Query>)> {
+        let Ok(mut analyzer) = self.index.tokenizer_for_field(field) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut clauses = Vec::new();
+        // Keep compounds such as package names together. Other punctuation
+        // separates literals and can never introduce query operators.
+        for literal in text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.')) {
+            let mut stream = analyzer.token_stream(literal);
+            let mut terms = Vec::new();
+            while stream.advance() {
+                let token = stream.token();
+                terms.push((token.position, Term::from_field_text(field, &token.text)));
+            }
+            if terms.is_empty() || !seen.insert(terms.clone()) {
+                continue;
+            }
+            let query: Box<dyn Query> = match terms.as_slice() {
+                [(_, term)] => Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)),
+                _ => Box::new(PhraseQuery::new_with_offset(terms)),
+            };
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(query, boost)) as Box<dyn Query>,
+            ));
         }
-        parser
+        clauses
     }
 
     /// Identifier-shaped tokens become high-boost exact term queries.
@@ -253,35 +276,37 @@ impl TantivyRetriever {
         if query.text.trim().is_empty() {
             return self.filter_clause(query);
         }
-        let parser = self.query_parser(&[
-            self.fields.symbol_path,
-            self.fields.title,
-            self.fields.section_text,
-            self.fields.package_name,
-            self.fields.signature,
-            self.fields.related_text,
-            self.fields.body,
-        ]);
-        let mut clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-        match parser.parse_query(query.text.trim()) {
-            Ok(parsed) => clauses.push((Occur::Should, parsed)),
-            Err(_e) => {
-                // Lenient fallback: index what parses.
-                let (parsed, errors) = parser.parse_query_lenient(query.text.trim());
-                if !errors.is_empty() {
-                    tracing::debug!(?errors, "lenient parse produced errors");
-                }
-                clauses.push((Occur::Should, parsed));
-            }
+        let mut matching = self.identifier_clauses(query.text.trim());
+        for (field, boost) in [
+            (self.fields.symbol_path, 10.0),
+            (self.fields.title, 5.0),
+            (self.fields.signature, 3.0),
+            (self.fields.section_text, 3.0),
+            (self.fields.package_name, 2.5),
+            (self.fields.related_text, 1.5),
+            (self.fields.body, 1.0),
+        ] {
+            matching.extend(self.literal_clauses(&query.text, field, boost));
         }
-        clauses.extend(self.identifier_clauses(query.text.trim()));
-        if let Some(filter) = self.filter_clause(query) {
-            clauses.push((Occur::Must, filter));
-        }
-        Some(Box::new(BooleanQuery::from(clauses)))
+        let matching: Box<dyn Query> = if matching.is_empty() {
+            Box::new(EmptyQuery)
+        } else {
+            Box::new(BooleanQuery::from(matching))
+        };
+        Some(Self::with_filter(matching, self.filter_clause(query)))
     }
 
-    fn snippet_for(&self, query: &str, doc: &TantivyDocument) -> String {
+    fn with_filter(matching: Box<dyn Query>, filter: Option<Box<dyn Query>>) -> Box<dyn Query> {
+        match filter {
+            Some(filter) => Box::new(BooleanQuery::from(vec![
+                (Occur::Must, matching),
+                (Occur::Must, filter),
+            ])),
+            None => matching,
+        }
+    }
+
+    fn snippet_for(&self, generator: Option<&SnippetGenerator>, doc: &TantivyDocument) -> String {
         let body_text = doc
             .get_first(self.fields.body)
             .and_then(|v| v.as_str())
@@ -289,23 +314,14 @@ impl TantivyRetriever {
         if body_text.trim().is_empty() {
             return self.signature_or_title(doc);
         }
-        let parser = self.query_parser(&[self.fields.body]);
-        let (body_query, _errors) = parser.parse_query_lenient(query);
-        let searcher = self.searcher();
-        let snippet = match SnippetGenerator::create(&searcher, &body_query, self.fields.body) {
-            Ok(mut generator) => {
-                generator.set_max_num_chars(SNIPPET_CHARS);
-                let snippet = generator.snippet_from_doc(doc);
-                snippet.fragment().trim().to_string()
+        if let Some(generator) = generator {
+            let snippet = generator.snippet_from_doc(doc);
+            let fragment = snippet.fragment().trim();
+            if !fragment.is_empty() {
+                return fragment.to_owned();
             }
-            Err(_) => String::new(),
-        };
-        if snippet.is_empty() {
-            // No body term matched; take the opening of the document.
-            truncate_at_word(body_text, SNIPPET_CHARS)
-        } else {
-            snippet
         }
+        truncate_at_word(body_text, SNIPPET_CHARS)
     }
 
     fn signature_or_title(&self, doc: &TantivyDocument) -> String {
@@ -392,11 +408,17 @@ impl KnowledgeRetriever for TantivyRetriever {
             .search(&tantivy_query, &TopDocs::with_limit(limit).order_by_score())
             .map_err(KnowledgeError::engine)?;
 
+        let body_query =
+            BooleanQuery::from(self.literal_clauses(&query.text, self.fields.body, 1.0));
+        let mut generator = SnippetGenerator::create(&searcher, &body_query, self.fields.body).ok();
+        if let Some(generator) = &mut generator {
+            generator.set_max_num_chars(SNIPPET_CHARS);
+        }
         let mut hits = Vec::with_capacity(top.len());
         for (score, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr).map_err(KnowledgeError::engine)?;
             if let Some(mut hit) = self.hit_from_doc(score, &doc) {
-                hit.snippet = self.snippet_for(&query.text, &doc);
+                hit.snippet = self.snippet_for(generator.as_ref(), &doc);
                 hits.push(hit);
             }
         }
@@ -422,7 +444,7 @@ impl KnowledgeRetriever for TantivyRetriever {
             .ok_or_else(|| KnowledgeError::DocumentNotFound(id.clone()))?;
         let doc: TantivyDocument = searcher.doc(*addr).map_err(KnowledgeError::engine)?;
         from_tantivy_doc(&self.fields, &doc)
-            .ok_or_else(|| KnowledgeError::DocumentNotFound(id.clone()))
+            .ok_or_else(|| KnowledgeError::Engine(format!("invalid stored document {id}")))
     }
 
     #[expect(
@@ -501,24 +523,15 @@ impl KnowledgeRetriever for TantivyRetriever {
             ));
         }
 
-        if !query.packages.is_empty() {
-            let filter = self.filter_clause(&SearchQuery {
-                text: String::new(),
-                packages: query.packages.clone(),
-                source_kinds: Vec::new(),
-                item_kinds: Vec::new(),
-                limit: query.limit,
-            });
-            if let Some(filter) = filter {
-                clauses.push((Occur::Must, filter));
-            }
-        }
-
-        let boolean = BooleanQuery::from(clauses);
+        let filter = self.filter_clause(&SearchQuery {
+            packages: query.packages.clone(),
+            ..SearchQuery::new("")
+        });
+        let boolean = Self::with_filter(Box::new(BooleanQuery::from(clauses)), filter);
         let searcher = self.searcher();
         let top = searcher
             .search(
-                &boolean,
+                boolean.as_ref(),
                 &TopDocs::with_limit(query.limit.max(1)).order_by_score(),
             )
             .map_err(KnowledgeError::engine)?;

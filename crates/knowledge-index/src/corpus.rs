@@ -88,7 +88,11 @@ pub fn build_corpus(
         }
     }
 
-    let generated = provider.generate(universe, &rustdoc_packages)?;
+    let generated = if rustdoc_packages.is_empty() {
+        Default::default()
+    } else {
+        provider.generate(universe, &rustdoc_packages)?
+    };
 
     if options.rustdoc_scope == RustdocScope::Workspace
         && let Some((spec, reason)) = generated.skipped.first()

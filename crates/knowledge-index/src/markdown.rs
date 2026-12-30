@@ -6,6 +6,7 @@
 //! metadata names a README explicitly, that wins over filename scanning.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use knowledge_core::{DocumentId, KnowledgeDocument, PackageIdentity, SourceKind, SourceSpan};
@@ -137,7 +138,7 @@ pub fn chunk_markdown(
         heading_text: String::new(),
         heading_level: HeadingLevel::H1,
         buf: String::new(),
-        buf_start_offset: 0,
+        source_range: None,
         section_ordinal: 0,
         chunk_ordinal: 0,
         docs: Vec::new(),
@@ -170,9 +171,16 @@ impl LineIndex {
         }
     }
 
-    fn line(&self, offset: usize) -> u32 {
+    fn position(&self, offset: usize) -> (u32, u32) {
         let before = self.newline_offsets.partition_point(|&n| n < offset);
-        u32::try_from(before + 1).unwrap_or(u32::MAX)
+        let line_start = before
+            .checked_sub(1)
+            .and_then(|index| self.newline_offsets.get(index))
+            .map_or(0, |newline| newline + 1);
+        (
+            u32::try_from(before + 1).unwrap_or(u32::MAX),
+            u32::try_from(offset - line_start + 1).unwrap_or(u32::MAX),
+        )
     }
 }
 
@@ -188,7 +196,7 @@ struct Chunker<'a> {
     heading_level: HeadingLevel,
     /// Accumulated content of the current chunk.
     buf: String,
-    buf_start_offset: usize,
+    source_range: Option<Range<usize>>,
     /// Ordinal of the current section (increments on each heading start);
     /// 0 is the preamble before the first heading.
     section_ordinal: usize,
@@ -198,7 +206,7 @@ struct Chunker<'a> {
 }
 
 impl Chunker<'_> {
-    fn on_event(&mut self, event: Event, range: std::ops::Range<usize>) {
+    fn on_event(&mut self, event: Event, range: Range<usize>) {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 // A new heading ends the previous section's content.
@@ -208,8 +216,6 @@ impl Chunker<'_> {
                 self.heading_level = level;
                 self.section_ordinal += 1;
                 self.chunk_ordinal = 0;
-                self.buf.clear();
-                self.buf_start_offset = range.end;
             }
             Event::End(TagEnd::Heading(_)) => {
                 self.collecting_heading = false;
@@ -220,17 +226,12 @@ impl Chunker<'_> {
                     self.heading_stack.pop();
                 }
                 self.heading_stack.push((level, title));
-                self.buf.clear();
-                self.buf_start_offset = range.end;
             }
             Event::Text(t) | Event::Code(t) => {
                 if self.collecting_heading {
                     self.heading_text.push_str(&t);
                 } else {
-                    if self.buf.is_empty() {
-                        self.buf_start_offset = range.start;
-                    }
-                    self.append_with_split(&t);
+                    self.append_with_split(&t, range);
                 }
             }
             Event::Start(Tag::Paragraph | Tag::List(_)) => {
@@ -253,16 +254,11 @@ impl Chunker<'_> {
                 if self.collecting_heading {
                     self.heading_text.push(' ');
                 } else {
-                    self.append_with_split(" ");
+                    self.append_with_split(" ", range);
                 }
             }
-            Event::Html(t) | Event::InlineHtml(t) => {
-                // HTML carries noise; a single line is kept for context.
-                self.append_with_split(&format!(
-                    "{}
-",
-                    t.trim()
-                ));
+            Event::Html(t) | Event::InlineHtml(t) if !self.collecting_heading => {
+                self.append_with_split(&format!("{}\n", t.trim()), range);
             }
             _ => {}
         }
@@ -270,9 +266,13 @@ impl Chunker<'_> {
 
     /// Appends text, splitting the chunk at this boundary if it would
     /// overflow `MAX_CHUNK_CHARS`.
-    fn append_with_split(&mut self, text: &str) {
+    fn append_with_split(&mut self, text: &str, range: Range<usize>) {
         self.split_if_full(text.len());
         self.buf.push_str(text);
+        match &mut self.source_range {
+            Some(source) => source.end = source.end.max(range.end),
+            None => self.source_range = Some(range),
+        }
     }
 
     fn split_if_full(&mut self, incoming: usize) {
@@ -285,6 +285,7 @@ impl Chunker<'_> {
     fn flush(&mut self) {
         let body = self.buf.trim().to_string();
         self.buf.clear();
+        let source_range = self.source_range.take();
         if body.is_empty() {
             return;
         }
@@ -308,8 +309,16 @@ impl Chunker<'_> {
             &self.chunk_ordinal.to_string(),
         ]);
 
-        let start_line = self.line_index.line(self.buf_start_offset);
-        let end_line = self.line_index.line(self.buf_start_offset + body.len());
+        let source_span = source_range.map(|range| {
+            let (start_line, start_col) = self.line_index.position(range.start);
+            let (end_line, end_col) = self.line_index.position(range.end);
+            SourceSpan {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            }
+        });
 
         self.docs.push(KnowledgeDocument {
             id,
@@ -321,12 +330,7 @@ impl Chunker<'_> {
             section_path,
             text: body,
             source_path: Some(self.file.abs_path.clone()),
-            source_span: Some(SourceSpan {
-                start_line,
-                start_col: 1,
-                end_line,
-                end_col: 1,
-            }),
+            source_span,
             related_symbols: Vec::new(),
             signature: None,
         });
@@ -401,6 +405,23 @@ mod tests {
         let docs = chunks("# A\ntext a\n\n# B\ntext b\n");
         assert_eq!(docs.len(), 2);
         assert_eq!(docs[1].section_path, vec!["B"]);
+    }
+
+    #[test]
+    fn spans_follow_source_ranges_instead_of_rendered_text() {
+        let docs =
+            chunks("# Heading\n\n[one](https://example.com)\n\n[three](https://example.com)\n");
+        let span = docs[0].source_span.expect("source span");
+        assert_eq!((span.start_line, span.end_line), (3, 5));
+    }
+
+    #[test]
+    fn split_inside_a_paragraph_starts_a_new_source_range() {
+        let first = "a".repeat(MAX_CHUNK_CHARS - 2);
+        let docs = chunks(&format!("{first}\n`second`\n"));
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[1].text, "second");
+        assert_eq!(docs[1].source_span.expect("source span").start_line, 2);
     }
 
     #[test]

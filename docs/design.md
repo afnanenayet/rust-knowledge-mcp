@@ -65,8 +65,8 @@ Empirically verified against nightly `1.100.0-nightly (a69a63265 2026-09-03)`:
   The parser checks this and fails with a diagnostic on mismatch. The JSON is
   a *versioned external format*; on upstream format bumps,
   `rustdoc-types` must be bumped in lockstep.
-- `Crate` has **no `crate_name` field** (older tutorials show one); the crate
-  name is taken from the cargo package, not the JSON.
+- `Crate` has **no `crate_name` field**. The root item's name is the library
+  target name, which can differ from the Cargo package name.
 - Item `Id` is a plain integer (`Id(pub u32)`), not the historical `"0:123"`
   string.
 - `Item.kind` does not exist as a JSON field; the kind is the tag of
@@ -107,9 +107,9 @@ Empirically verified against nightly `1.100.0-nightly (a69a63265 2026-09-03)`:
 ### Tantivy 0.26.1
 
 Local LSM index; used for weighted multi-field lexical retrieval:
-`Schema::builder`, `Index::create_in_dir`/`open_in_dir`,
-`QueryParser::for_index` with `set_field_boost`, `TermQuery`/`BooleanQuery`
-for filters and exact identifier boosting, `SnippetGenerator` for compact
+`Schema::builder`, `Index::create_in_dir`/`open_in_dir`, per-field tokenizers
+and boosted literal queries, `TermQuery`/`BooleanQuery` for filters and exact
+identifier boosting, `SnippetGenerator` for compact
 previews, stored fields give us `get(id)` without a second document store
 (plus a JSONL corpus dump for inspectability). Empirical 0.26 notes that
 differ from older tutorials:
@@ -249,12 +249,17 @@ exactly this way.
 
 ```
 <workspace>/.rust-knowledge/            (or --index-dir; never committed)
-├── index-meta.json                     (fingerprint + provenance, below)
-├── tantivy/                            (the index)
-├── corpus.jsonl                        (normalized docs, debug/inspectability)
-└── cache/rustdoc/<name>-<version>.json (rustdoc artifacts, named by version so
-                                         two versions of a crate never collide)
+├── current                             (published generation name)
+├── generation-*/
+│   ├── index-meta.json                 (fingerprint + provenance, below)
+│   ├── tantivy/                        (the index)
+│   └── corpus.jsonl                    (normalized docs, debug/inspectability)
+└── cache/rustdoc/                      (per-run rustdoc scratch space)
 ```
+
+Builders replace `current` atomically after all generation files have been
+written. Readers resolve it once at open time. Old generations stay on disk
+so running readers can finish using them.
 
 `index-meta.json` records: workspace root, Cargo.lock hash, cargo metadata
 fingerprint, cargo/rustdoc versions, rustdoc format_version (61), index schema

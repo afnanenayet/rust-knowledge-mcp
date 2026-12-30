@@ -36,6 +36,12 @@ unstable): `rustup toolchain install nightly`. Indexing with
 (expensive once, then queries are cheap). The index lands in
 `<workspace>/.rust-knowledge`.
 
+Generated rustdoc uses the workspace build target and checks each package's
+features against Cargo metadata. If Cargo cannot generate a matching artifact,
+indexing reports the failure; `--rustdoc-scope all` keeps the available docs
+and reports skipped packages. Rebuild existing indexes after upgrading to
+schema v2, and restart running MCP servers to open the new generation.
+
 ## CLI
 
     rust-knowledge packages                       # the resolved universe

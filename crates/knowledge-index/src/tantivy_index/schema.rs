@@ -19,7 +19,7 @@ use crate::error::IndexError;
 
 /// Bump when the field layout changes; the retriever refuses to read indexes
 /// built with a different version.
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
 
 /// All index fields, resolved against the schema at open time.
 #[derive(Clone, Debug)]
@@ -28,6 +28,8 @@ pub struct IndexFields {
     pub id: Field,
     /// Cargo's opaque package id (provenance only).
     pub package_id: Field,
+    pub package_manifest: Field,
+    pub package_source: Field,
     /// Tokenized, searchable package name.
     pub package_name: Field,
     /// Raw lowercased package name (filter).
@@ -104,6 +106,8 @@ pub fn build_schema() -> Schema {
     let mut builder = Schema::builder();
     builder.add_text_field("id", raw());
     builder.add_text_field("package_id", stored_only());
+    builder.add_text_field("package_manifest", stored_only());
+    builder.add_text_field("package_source", stored_only());
     builder.add_text_field("package_name", text());
     builder.add_text_field("package_name_raw", raw());
     builder.add_text_field("package_version", stored_only());
@@ -140,6 +144,8 @@ impl IndexFields {
         Ok(IndexFields {
             id: field(schema, "id")?,
             package_id: field(schema, "package_id")?,
+            package_manifest: field(schema, "package_manifest")?,
+            package_source: field(schema, "package_source")?,
             package_name: field(schema, "package_name")?,
             package_name_raw: field(schema, "package_name_raw")?,
             package_version: field(schema, "package_version")?,
@@ -178,6 +184,13 @@ pub fn to_tantivy_doc(fields: &IndexFields, doc: &KnowledgeDocument) -> TantivyD
     let mut td = TantivyDocument::default();
     td.add_text(fields.id, doc.id.as_str());
     td.add_text(fields.package_id, doc.package.package_id.as_str());
+    td.add_text(
+        fields.package_manifest,
+        doc.package.manifest_path.to_string_lossy(),
+    );
+    if let Some(source) = &doc.package.source {
+        td.add_text(fields.package_source, source);
+    }
     td.add_text(fields.package_name, doc.package.name.as_str());
     td.add_text(fields.package_name_raw, doc.package.name.to_lowercase());
     td.add_text(fields.package_version, doc.package.version.as_str());
@@ -257,8 +270,8 @@ pub fn from_tantivy_doc(fields: &IndexFields, doc: &TantivyDocument) -> Option<K
             package_id,
             name,
             version,
-            source: None,
-            manifest_path: PathBuf::new(),
+            source: str_of(doc, fields.package_source),
+            manifest_path: PathBuf::from(str_of(doc, fields.package_manifest)?),
         },
         source_kind,
         title: str_of(doc, fields.title).unwrap_or_default(),

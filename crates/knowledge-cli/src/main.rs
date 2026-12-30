@@ -313,17 +313,24 @@ fn dump_docs(
     prebuilt_rustdoc: Option<&PathBuf>,
     json: bool,
 ) -> anyhow::Result<()> {
-    let universe = load_universe(cli)?;
     let scope = parse_scope(rustdoc_scope)?;
+    let universe = if prebuilt_rustdoc.is_none() && scope != RustdocScope::None {
+        CargoUniverse::load_for_rustdoc(
+            cli.config.manifest_path.as_deref(),
+            cli.config.cargo.as_deref(),
+            Some("nightly"),
+        )
+        .context("failed to load the resolved Cargo universe")?
+    } else {
+        load_universe(cli)?
+    };
     let index_dir = cli.config.resolve_index_dir(universe.workspace_root());
 
     let provider: Box<dyn knowledge_index::rustdoc::RustdocProvider> = match prebuilt_rustdoc {
         Some(dir) => Box::new(PrebuiltRustdocProvider { dir: dir.clone() }),
-        None => Box::new(GeneratedRustdocProvider::new(
+        None => Box::new(GeneratedRustdocProvider::for_universe(
             &universe,
             index_dir.join("cache").join("rustdoc"),
-            Some("nightly".to_string()),
-            cli.config.cargo.as_deref(),
         )),
     };
 

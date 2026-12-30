@@ -18,7 +18,7 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo-workspace")
 }
 
-fn build_temp_index(tag: &str) -> (tempfile::TempDir, TantivyRetriever) {
+fn build_temp_index() -> (tempfile::TempDir, TantivyRetriever) {
     let universe =
         CargoUniverse::load(Some(&fixture_dir().join("Cargo.toml"))).expect("cargo metadata");
     let provider = PrebuiltRustdocProvider {
@@ -50,14 +50,7 @@ fn build_temp_index(tag: &str) -> (tempfile::TempDir, TantivyRetriever) {
     };
     build_index(dir.path(), &documents, &meta).expect("build index");
     let retriever = TantivyRetriever::open(dir.path()).expect("open index");
-    // Leak the TempDir: tests read it for their whole life.
-    #[expect(
-        clippy::mem_forget,
-        reason = "leak the TempDir for the test's lifetime"
-    )]
-    std::mem::forget(dir);
-    let _ = tag;
-    (tempfile::TempDir::new().expect("unused"), retriever)
+    (dir, retriever)
 }
 
 fn search(retriever: &TantivyRetriever, query: &str) -> Vec<knowledge_core::SearchHit> {
@@ -68,7 +61,7 @@ fn search(retriever: &TantivyRetriever, query: &str) -> Vec<knowledge_core::Sear
 
 #[test]
 fn identifier_query_finds_the_symbol() {
-    let (_dir, retriever) = build_temp_index("id");
+    let (_dir, retriever) = build_temp_index();
     let hits = search(&retriever, "write_all");
     assert!(!hits.is_empty());
     let top = &hits[0];
@@ -85,7 +78,7 @@ fn identifier_query_finds_the_symbol() {
 
 #[test]
 fn conceptual_query_finds_offload_guidance() {
-    let (_dir, retriever) = build_temp_index("concept");
+    let (_dir, retriever) = build_temp_index();
     let hits = search(
         &retriever,
         "how should CPU intensive work be handled in the async runtime",
@@ -112,7 +105,7 @@ fn conceptual_query_finds_offload_guidance() {
 
 #[test]
 fn conceptual_query_finds_buffering_guidance() {
-    let (_dir, retriever) = build_temp_index("buffer");
+    let (_dir, retriever) = build_temp_index();
     let hits = search(&retriever, "assembling payloads in memory before flushing");
     assert!(hits.len() >= 2, "want a few candidates, got {}", hits.len());
     let top4: Vec<String> = hits
@@ -133,7 +126,7 @@ fn conceptual_query_finds_buffering_guidance() {
 
 #[test]
 fn package_filter_restricts_results() {
-    let (_dir, retriever) = build_temp_index("filter");
+    let (_dir, retriever) = build_temp_index();
     let query = SearchQuery {
         packages: vec!["base64".into()],
         ..SearchQuery::new("engine encode")
@@ -158,7 +151,7 @@ fn package_filter_restricts_results() {
 
 #[test]
 fn source_kind_filter_restricts_results() {
-    let (_dir, retriever) = build_temp_index("kind-filter");
+    let (_dir, retriever) = build_temp_index();
     let query = SearchQuery {
         source_kinds: vec![SourceKind::CrateReadme],
         ..SearchQuery::new("runtime writer")
@@ -172,7 +165,7 @@ fn source_kind_filter_restricts_results() {
 
 #[test]
 fn item_kind_filter_restricts_results() {
-    let (_dir, retriever) = build_temp_index("item-filter");
+    let (_dir, retriever) = build_temp_index();
     let query = SearchQuery {
         item_kinds: vec!["function".into()],
         ..SearchQuery::new("write")
@@ -187,7 +180,7 @@ fn item_kind_filter_restricts_results() {
 
 #[test]
 fn get_round_trips_the_document() {
-    let (_dir, retriever) = build_temp_index("get");
+    let (_dir, retriever) = build_temp_index();
     let hits = search(&retriever, "offload_blocking");
     let hit = hits
         .iter()
@@ -215,11 +208,14 @@ fn get_round_trips_the_document() {
             .unwrap()
             .ends_with("crates/demo-core/src/lib.rs")
     );
+    for original in retriever.read_corpus().expect("read corpus") {
+        assert_eq!(retriever.get(&original.id).expect("get"), original);
+    }
 }
 
 #[test]
 fn missing_document_id_is_a_typed_error() {
-    let (_dir, retriever) = build_temp_index("missing");
+    let (_dir, retriever) = build_temp_index();
     let err = retriever
         .get(&knowledge_core::DocumentId::from_raw("a".repeat(32)).unwrap())
         .expect_err("not found");
@@ -231,7 +227,7 @@ fn missing_document_id_is_a_typed_error() {
 
 #[test]
 fn symbol_lookup_exact_and_bare() {
-    let (_dir, retriever) = build_temp_index("symbol");
+    let (_dir, retriever) = build_temp_index();
     let exact = retriever
         .symbol_lookup(&SymbolQuery::new("demo_core::writer::Writer::write_all"))
         .expect("lookup");
@@ -256,7 +252,7 @@ fn symbol_lookup_exact_and_bare() {
 
 #[test]
 fn symbol_lookup_separates_crate_versions() {
-    let (_dir, retriever) = build_temp_index("symbol-versions");
+    let (_dir, retriever) = build_temp_index();
     let infos = retriever
         .symbol_lookup(&SymbolQuery {
             symbol: "Engine::encode".into(),
@@ -287,7 +283,7 @@ fn symbol_lookup_separates_crate_versions() {
 
 #[test]
 fn snippets_are_compact() {
-    let (_dir, retriever) = build_temp_index("snippets");
+    let (_dir, retriever) = build_temp_index();
     for query in [
         "runtime offload blocking CPU work",
         "writer buffering",
@@ -308,11 +304,73 @@ fn snippets_are_compact() {
 
 #[test]
 fn search_does_not_expose_query_syntax() {
-    // Tantivy syntax like field:term or +must must be treated as text.
-    let (_dir, retriever) = build_temp_index("syntax");
-    let hits = search(&retriever, "title:write_all");
-    // It must not error, and results (if any) must be real documents.
-    for hit in &hits {
-        assert!(!hit.id.as_str().is_empty());
-    }
+    let (_dir, retriever) = build_temp_index();
+    let hits = search(&retriever, "title:never_fails");
+    assert!(
+        hits.iter().any(|hit| {
+            hit.symbol_path.as_deref() == Some("demo_core::writer::Writer::write_all")
+        }),
+        "body terms must still match: {hits:?}"
+    );
+    assert!(search(&retriever, "*").is_empty());
+}
+
+#[test]
+fn filters_do_not_match_unrelated_queries() {
+    let (_dir, retriever) = build_temp_index();
+    let query = SearchQuery {
+        packages: vec!["demo-core".into()],
+        ..SearchQuery::new("zzznomatchingkeywordzzz")
+    };
+    assert!(retriever.search(&query).expect("search").is_empty());
+
+    let query = SymbolQuery {
+        packages: query.packages,
+        limit: 50,
+        ..SymbolQuery::new("zzznomatchingsymbolzzz")
+    };
+    assert!(retriever.symbol_lookup(&query).expect("lookup").is_empty());
+}
+
+#[test]
+fn readers_keep_their_generation_across_rebuilds() {
+    let (dir, old) = build_temp_index();
+    let old_corpus = old.read_corpus().expect("old corpus");
+    let mut meta = old.meta().clone();
+    meta.document_count = 0;
+    build_index(dir.path(), &[], &meta).expect("publish rebuild");
+
+    let new = TantivyRetriever::open(dir.path()).expect("new reader");
+    assert_eq!(new.meta().document_count, 0);
+    assert!(new.read_corpus().expect("new corpus").is_empty());
+    assert!(search(&new, "write_all").is_empty());
+
+    assert_eq!(old.meta().document_count, old_corpus.len());
+    assert_eq!(old.read_corpus().expect("old corpus"), old_corpus);
+    assert!(!search(&old, "write_all").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_rebuild_leaves_published_generation_intact() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let (dir, old) = build_temp_index();
+    let mut meta = old.meta().clone();
+    // Metadata serialization fails after Tantivy and the corpus are written.
+    meta.workspace_root = PathBuf::from(OsString::from_vec(vec![0xff]));
+    let error = build_index(dir.path(), &[], &meta).expect_err("invalid metadata");
+    assert!(matches!(
+        error,
+        knowledge_index::IndexError::MetaCorrupt { .. }
+    ));
+
+    let reopened = TantivyRetriever::open(dir.path()).expect("reopen original generation");
+    assert_eq!(reopened.meta().document_count, old.meta().document_count);
+    assert_eq!(
+        reopened.read_corpus().expect("corpus"),
+        old.read_corpus().expect("old corpus")
+    );
+    assert!(!search(&reopened, "write_all").is_empty());
 }
