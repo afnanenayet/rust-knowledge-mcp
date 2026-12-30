@@ -149,7 +149,7 @@ impl CargoRun {
         }
     }
 
-    fn rustdoc_target(&self) -> Result<String, IndexError> {
+    fn configured_target(&self) -> Result<Option<String>, IndexError> {
         // Ask Cargo for its effective build configuration, including env overrides.
         let config = self
             .command()
@@ -167,9 +167,9 @@ impl CargoRun {
             let config: CargoTargetConfig =
                 serde_json::from_slice(&config.stdout).map_err(IndexError::cargo_metadata)?;
             return match config.build.target {
-                CargoTarget::Single(target) => Ok(target),
+                CargoTarget::Single(target) => Ok(Some(target)),
                 CargoTarget::Multiple(targets) => match targets.as_slice() {
-                    [target] => Ok(target.clone()),
+                    [target] => Ok(Some(target.clone())),
                     _ => Err(IndexError::cargo_metadata(
                         "rustdoc indexing requires a single Cargo build target",
                     )),
@@ -180,6 +180,10 @@ impl CargoRun {
         if !stderr.contains("config value `build.target` is not set") {
             return Err(IndexError::cargo_metadata(stderr.trim()));
         }
+        Ok(None)
+    }
+
+    fn host_target(&self) -> Result<String, IndexError> {
         let version = self
             .command()
             .arg("-vV")
@@ -301,7 +305,12 @@ impl CargoUniverse {
         command.args(["metadata", "--format-version", "1", "--all-features"]);
         run.manifest_arg(&mut command);
         if rustdoc {
-            command.arg("--filter-platform").arg(run.rustdoc_target()?);
+            let host = run.host_target()?;
+            if let Some(target) = run.configured_target()?.filter(|target| *target != host) {
+                command.arg("--filter-platform").arg(target);
+            }
+            // Build scripts and proc macros still run on the host.
+            command.arg("--filter-platform").arg(host);
         }
         let output = command.output().map_err(IndexError::cargo_metadata)?;
         if !output.status.success() {

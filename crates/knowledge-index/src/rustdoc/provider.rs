@@ -41,6 +41,14 @@ pub struct GeneratedRustdocs {
     scratch: Option<tempfile::TempDir>,
 }
 
+impl GeneratedRustdocs {
+    pub(crate) fn is_temporary_source(&self, path: &Path) -> bool {
+        self.scratch
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir.path()))
+    }
+}
+
 /// Generates or locates rustdoc JSON artifacts for packages.
 pub trait RustdocProvider {
     /// Generates or locates artifacts for the selected packages.
@@ -168,7 +176,6 @@ struct DocUnitGraph {
 struct DocUnit {
     pkg_id: cargo_metadata::PackageId,
     platform: Option<String>,
-    features: Vec<String>,
 }
 
 fn run_rustdoc(command: &mut Command) -> Result<std::process::Output, IndexError> {
@@ -199,11 +206,11 @@ impl RustdocProvider for GeneratedRustdocProvider {
         }
         std::fs::create_dir_all(&self.artifact_dir)
             .map_err(|e| IndexError::io(&self.artifact_dir, e))?;
-        let scratch = tempfile::tempdir_in(&self.artifact_dir)
+        let artifact_dir = std::fs::canonicalize(&self.artifact_dir)
             .map_err(|e| IndexError::io(&self.artifact_dir, e))?;
-        // Cargo interprets this path relative to the workspace invocation.
-        let scratch_path =
-            std::path::absolute(scratch.path()).map_err(|e| IndexError::io(scratch.path(), e))?;
+        let scratch =
+            tempfile::tempdir_in(&artifact_dir).map_err(|e| IndexError::io(&artifact_dir, e))?;
+        let scratch_path = scratch.path();
         let target_dir = scratch_path.join("target");
 
         let cargo_version = self.query_cargo_version();
@@ -217,7 +224,7 @@ impl RustdocProvider for GeneratedRustdocProvider {
             };
 
             let member = universe.is_workspace_member(&pkg.id);
-            match self.generate_package(universe, pkg, member, &target_dir, &lib_name) {
+            match self.generate_package(pkg, member, &target_dir, &lib_name) {
                 Ok(src) => {
                     let dest = scratch_path.join(format!("{}.json", out.artifacts.len()));
                     std::fs::rename(&src, &dest).map_err(|e| IndexError::io(&src, e))?;
@@ -241,7 +248,6 @@ impl RustdocProvider for GeneratedRustdocProvider {
 impl GeneratedRustdocProvider {
     fn generate_package(
         &self,
-        universe: &CargoUniverse,
         pkg: &Package,
         member: bool,
         target_dir: &Path,
@@ -251,8 +257,8 @@ impl GeneratedRustdocProvider {
             spec: pkg.id.repr.clone(),
             reason,
         };
-        // Cargo accepts feature flags for workspace members only. For all
-        // packages, verify what it will actually document before indexing it.
+        // Use Cargo's actual doc unit. Metadata's package-level feature
+        // list may combine incompatible dev, host and library contexts.
         let plan = run_rustdoc(self.rustdoc_command(pkg, target_dir, member).args([
             "-Z",
             "unstable-options",
@@ -273,17 +279,6 @@ impl GeneratedRustdocProvider {
                 "Cargo selected a different package for rustdoc".into(),
             ));
         };
-        if universe.node(&pkg.id).is_some() {
-            let mut expected = universe.enabled_features(&pkg.id);
-            let mut actual = unit.features.clone();
-            expected.sort_unstable();
-            actual.sort_unstable();
-            if expected != actual {
-                return Err(failed(format!(
-                    "rustdoc selected features {actual:?}, but the workspace resolved {expected:?}"
-                )));
-            }
-        }
         let mut doc_dir = target_dir.to_path_buf();
         if let Some(platform) = &unit.platform {
             let Some(target) = Path::new(platform)

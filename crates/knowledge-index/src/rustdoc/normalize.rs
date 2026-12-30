@@ -6,16 +6,17 @@
 //! Derive-generated/synthetic impls and impls of foreign traits are skipped
 //! as compiler noise; trait items and local-trait impl methods are kept.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use knowledge_core::{DocumentId, KnowledgeDocument, PackageIdentity, SourceKind, SourceSpan};
 use rustdoc_types::{Crate, Id, Item, ItemEnum, Visibility};
-use serde::Deserialize as _;
+use serde::{Deserialize as _, Serialize};
+use serde_json::Value;
 use tracing::{debug, info, info_span};
 
 use crate::error::IndexError;
-use crate::rustdoc::render::{render_function, render_path, render_type};
+use crate::rustdoc::render::render_function;
 
 /// Result of normalizing one rustdoc artifact.
 pub struct RustdocNormalized {
@@ -95,15 +96,16 @@ pub fn normalize(
         .unwrap_or_else(|| package.name.replace('-', "_"));
     walker.walk_item(parsed.root, &root_path, Context::Root);
 
+    let documents = walker.finish();
     info!(
-        documents = walker.docs.len(),
+        documents = documents.len(),
         format_version = got,
         "normalized rustdoc artifact"
     );
 
     Ok(RustdocNormalized {
         format_version: got,
-        documents: walker.docs,
+        documents,
         warnings,
     })
 }
@@ -152,29 +154,58 @@ fn parse_crate(raw: &str) -> Result<Crate, String> {
 }
 
 /// Where an item sits, driving inclusion policy.
-#[derive(Clone, Copy, PartialEq)]
-enum Context<'a> {
+#[derive(Clone, Copy)]
+enum Context<'a, 'path> {
     /// Module tree: only public items count.
     Module,
     /// Inside a trait declaration: items are API even though rustdoc marks
     /// them with default visibility.
     Trait,
     /// Inherent methods must still be public.
-    InherentImpl(&'a str),
+    InherentImpl(&'a rustdoc_types::Impl),
     /// Trait methods inherit their visibility from the trait.
     TraitImpl {
-        self_type: &'a str,
-        trait_path: &'a str,
-        trait_type: &'a str,
+        implementation: &'a rustdoc_types::Impl,
+        trait_path: &'path str,
     },
     /// The crate root module itself.
     Root,
 }
 
-impl Context<'_> {
+impl Context<'_, '_> {
     fn requires_public(self) -> bool {
         matches!(self, Self::Module | Self::InherentImpl(_))
     }
+}
+
+fn structural_key(krate: &Crate, value: impl Serialize) -> String {
+    fn resolve_paths(krate: &Crate, value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(id) = fields.remove("id")
+                    && let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok())
+                    && let Some(summary) = krate.paths.get(&Id(id))
+                {
+                    fields.insert("path".into(), Value::String(summary.path.join("::")));
+                }
+                for value in fields.values_mut() {
+                    resolve_paths(krate, value);
+                }
+            }
+            Value::Array(items) => {
+                for value in items {
+                    resolve_paths(krate, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Preserve all qualifiers and type arguments, while eliminating rustdoc's
+    // artifact-local numeric IDs.
+    let mut value = serde_json::to_value(value).expect("rustdoc types serialize to JSON");
+    resolve_paths(krate, &mut value);
+    value.to_string()
 }
 
 struct Walker<'a> {
@@ -183,11 +214,11 @@ struct Walker<'a> {
     workspace_root: &'a Path,
     active: HashSet<Id>,
     emitted: HashSet<(Id, DocumentId)>,
-    docs: Vec<KnowledgeDocument>,
+    docs: Vec<(KnowledgeDocument, Option<&'a rustdoc_types::Impl>)>,
 }
 
-impl Walker<'_> {
-    fn walk_item(&mut self, id: Id, path: &str, ctx: Context<'_>) {
+impl<'a> Walker<'a> {
+    fn walk_item(&mut self, id: Id, path: &str, ctx: Context<'a, '_>) {
         // A re-export may point back to a module on the current path.
         if self.active.insert(id) {
             self.walk_item_inner(id, path, ctx);
@@ -195,7 +226,7 @@ impl Walker<'_> {
         }
     }
 
-    fn walk_item_inner(&mut self, id: Id, path: &str, ctx: Context<'_>) {
+    fn walk_item_inner(&mut self, id: Id, path: &str, ctx: Context<'a, '_>) {
         let Some(item) = self.krate.index.get(&id) else {
             return;
         };
@@ -320,9 +351,7 @@ impl Walker<'_> {
         // Impl blocks of foreign traits on local types (Debug, From, ...) are
         // boilerplate for every type in existence: skip them. Inherent impls
         // and impls of local traits are the interesting ones.
-        let self_type = render_type(&imp.for_);
         let trait_path;
-        let trait_type;
         let context =
             if let Some(trait_) = &imp.trait_ {
                 if !self.krate.index.get(&trait_.id).is_some_and(|item| {
@@ -333,14 +362,12 @@ impl Walker<'_> {
                 trait_path = self
                     .symbol_path_of(trait_.id)
                     .unwrap_or_else(|| trait_.path.clone());
-                trait_type = render_path(trait_);
                 Context::TraitImpl {
-                    self_type: &self_type,
+                    implementation: imp,
                     trait_path: &trait_path,
-                    trait_type: &trait_type,
                 }
             } else {
-                Context::InherentImpl(&self_type)
+                Context::InherentImpl(imp)
             };
         for child in &imp.items {
             if let Some(name) = self.item_name(*child) {
@@ -382,7 +409,7 @@ impl Walker<'_> {
         );
     }
 
-    fn emit_item(&mut self, item: &Item, path: &str, kind: &str, ctx: Context<'_>) {
+    fn emit_item(&mut self, item: &Item, path: &str, kind: &str, ctx: Context<'a, '_>) {
         if ctx.requires_public() && !Self::is_public(item) {
             return;
         }
@@ -394,7 +421,7 @@ impl Walker<'_> {
         item: &Item,
         path: &str,
         f: &rustdoc_types::Function,
-        ctx: Context<'_>,
+        ctx: Context<'a, '_>,
     ) {
         if ctx.requires_public() && !Self::is_public(item) {
             return;
@@ -418,25 +445,22 @@ impl Walker<'_> {
         source_kind: SourceKind,
         item_kind: Option<&str>,
         signature: Option<String>,
-        context: Context<'_>,
+        context: Context<'a, '_>,
     ) {
-        let (self_type, trait_path, trait_type) = match context {
-            Context::InherentImpl(self_type) => (self_type, "", ""),
+        let (implementation, trait_path) = match context {
+            Context::InherentImpl(implementation) => (Some(implementation), ""),
             Context::TraitImpl {
-                self_type,
+                implementation,
                 trait_path,
-                trait_type,
-            } => (self_type, trait_path, trait_type),
-            _ => ("", "", ""),
+            } => (Some(implementation), trait_path),
+            _ => (None, ""),
         };
         let id = DocumentId::from_identity(&[
             &self.package.package_id,
             source_kind.as_str(),
             path,
-            item_kind.unwrap_or_default(),
-            self_type,
-            trait_path,
-            trait_type,
+            "",
+            "",
         ]);
         if !self.emitted.insert((item.id, id.clone())) {
             return;
@@ -450,7 +474,7 @@ impl Walker<'_> {
 
         let (source_path, source_span) = self.resolve_span(item);
 
-        self.docs.push(KnowledgeDocument {
+        let document = KnowledgeDocument {
             id,
             package: self.package.clone(),
             source_kind,
@@ -463,7 +487,34 @@ impl Walker<'_> {
             source_span,
             related_symbols: related,
             signature,
-        });
+        };
+        self.docs.push((document, implementation));
+    }
+
+    fn finish(self) -> Vec<KnowledgeDocument> {
+        let mut counts = HashMap::new();
+        for (doc, _) in &self.docs {
+            *counts.entry(doc.id.clone()).or_insert(0) += 1;
+        }
+        self.docs
+            .into_iter()
+            .map(|(mut doc, implementation)| {
+                // Keep previously issued IDs for symbols that have one declaration.
+                if counts.get(&doc.id).is_some_and(|count| *count > 1) {
+                    let key = implementation
+                        .map(|imp| structural_key(self.krate, (&imp.for_, &imp.trait_)))
+                        .unwrap_or_default();
+                    doc.id = DocumentId::from_identity(&[
+                        &doc.package.package_id,
+                        doc.source_kind.as_str(),
+                        doc.symbol_path.as_deref().unwrap_or_default(),
+                        doc.item_kind.as_deref().unwrap_or_default(),
+                        &key,
+                    ]);
+                }
+                doc
+            })
+            .collect()
     }
 
     /// Resolves intra-doc link targets of this item to symbol paths.

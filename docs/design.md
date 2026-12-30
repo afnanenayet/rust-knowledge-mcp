@@ -259,7 +259,20 @@ exactly this way.
 
 Builders replace `current` atomically after all generation files have been
 written. Readers resolve it once at open time. Old generations stay on disk
-so running readers can finish using them.
+so running readers can finish using them. To reclaim disk space, stop all
+readers and index builders for that index, then run from the workspace root
+(set `index` to your custom `--index-dir` if applicable):
+
+```sh
+index=.rust-knowledge
+current=$(cat "$index/current") &&
+  [ -n "$current" ] && [ -d "$index/$current" ] &&
+  for generation in "$index"/generation-*; do
+    if [ -d "$generation" ] && [ "$generation" != "$index/$current" ]; then
+      rm -r -- "$generation"
+    fi
+  done
+```
 
 `index-meta.json` records: workspace root, Cargo.lock hash, cargo metadata
 fingerprint, cargo/rustdoc versions, rustdoc format_version (61), index schema
