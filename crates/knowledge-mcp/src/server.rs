@@ -118,10 +118,17 @@ impl KnowledgeServer {
             item_kinds: params.item_kinds.unwrap_or_default(),
             limit: params.limit.unwrap_or(8).clamp(1, 50),
         };
-        let hits = self
+        let hits = match self
             .retrieve(move |retriever| retriever.search(&query))
             .await?
-            .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
+        {
+            Ok(hits) => hits,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "search failed: {e}"
+                ))]));
+            }
+        };
 
         let results: Vec<serde_json::Value> = hits
             .iter()
@@ -207,10 +214,17 @@ impl KnowledgeServer {
             packages: params.packages.unwrap_or_default(),
             limit: params.limit.unwrap_or(5).clamp(1, 50),
         };
-        let infos = self
+        let infos = match self
             .retrieve(move |retriever| retriever.symbol_lookup(&query))
             .await?
-            .map_err(|e| McpError::internal_error(format!("symbol lookup failed: {e}"), None))?;
+        {
+            Ok(infos) => infos,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "symbol lookup failed: {e}"
+                ))]));
+            }
+        };
         let results: Vec<serde_json::Value> = infos
             .iter()
             .map(|info| {

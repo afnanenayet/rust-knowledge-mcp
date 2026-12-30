@@ -102,6 +102,11 @@ impl TantivyRetriever {
         self.reader.searcher()
     }
 
+    fn clamped_limit(searcher: &tantivy::Searcher, requested: usize) -> usize {
+        let num_docs = usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX);
+        requested.max(1).min(num_docs.max(1))
+    }
+
     fn literal_clauses(
         &self,
         text: &str,
@@ -211,6 +216,14 @@ impl TantivyRetriever {
             let mut package_clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
             for package in &query.packages {
                 let spec = package.trim().to_lowercase();
+                if spec.is_empty() {
+                    // An empty spec is garbage, not a wildcard. Skipping it
+                    // must never lift the filter: if every spec is empty the
+                    // clause list stays empty and the BooleanQuery below
+                    // matches nothing (tantivy maps an empty BooleanQuery to
+                    // an EmptyScorer).
+                    continue;
+                }
                 if let Some((name, version)) = spec.split_once('@') {
                     package_clauses.push((
                         Occur::Should,
@@ -252,10 +265,17 @@ impl TantivyRetriever {
         if !query.item_kinds.is_empty() {
             let mut kind_clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
             for kind in &query.item_kinds {
+                // Same normalization as package specs: trim + lowercase, and
+                // an empty spec is garbage that must select nothing rather
+                // than widen the filter to every kindless document.
+                let spec = kind.trim().to_lowercase();
+                if spec.is_empty() {
+                    continue;
+                }
                 kind_clauses.push((
                     Occur::Should,
                     Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.item_kind, &kind.to_lowercase()),
+                        Term::from_field_text(self.fields.item_kind, &spec),
                         IndexRecordOption::Basic,
                     )),
                 ));
@@ -272,7 +292,7 @@ impl TantivyRetriever {
         }
     }
 
-    fn build_search_query(&self, query: &SearchQuery) -> Option<Box<dyn tantivy::query::Query>> {
+    fn build_search_query(&self, query: &SearchQuery) -> Option<Box<dyn Query>> {
         if query.text.trim().is_empty() {
             return self.filter_clause(query);
         }
@@ -399,11 +419,11 @@ impl KnowledgeRetriever for TantivyRetriever {
         let _enter = span.enter();
         let start = std::time::Instant::now();
 
-        let limit = query.limit.max(1);
         let tantivy_query = self
             .build_search_query(query)
             .ok_or_else(|| KnowledgeError::Engine("empty query".into()))?;
         let searcher = self.searcher();
+        let limit = Self::clamped_limit(&searcher, query.limit);
         let top = searcher
             .search(&tantivy_query, &TopDocs::with_limit(limit).order_by_score())
             .map_err(KnowledgeError::engine)?;
@@ -532,7 +552,7 @@ impl KnowledgeRetriever for TantivyRetriever {
         let top = searcher
             .search(
                 boolean.as_ref(),
-                &TopDocs::with_limit(query.limit.max(1)).order_by_score(),
+                &TopDocs::with_limit(Self::clamped_limit(&searcher, query.limit)).order_by_score(),
             )
             .map_err(KnowledgeError::engine)?;
 

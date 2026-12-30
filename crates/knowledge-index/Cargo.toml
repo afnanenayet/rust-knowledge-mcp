@@ -23,6 +23,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 home = "0.5.12"
+proptest = "1.11.0"
 criterion = "0.8.2"
 
 [[bench]]

@@ -132,6 +132,7 @@ pub fn chunk_markdown(
     let mut chunker = Chunker {
         package,
         file,
+        source: text,
         line_index: LineIndex::new(text),
         heading_stack: Vec::new(),
         collecting_heading: false,
@@ -187,6 +188,7 @@ impl LineIndex {
 struct Chunker<'a> {
     package: &'a PackageIdentity,
     file: &'a MarkdownFile,
+    source: &'a str,
     line_index: LineIndex,
     /// (level, title) heading ancestry of the current section.
     heading_stack: Vec<(HeadingLevel, String)>,
@@ -264,9 +266,30 @@ impl Chunker<'_> {
         }
     }
 
-    /// Appends text, splitting the chunk at this boundary if it would
-    /// overflow `MAX_CHUNK_CHARS`.
-    fn append_with_split(&mut self, text: &str, range: Range<usize>) {
+    /// Split at event boundaries first, and split oversized events at UTF-8
+    /// boundaries. Subranges are exact when the event text is unchanged.
+    fn append_with_split(&mut self, mut text: &str, range: Range<usize>) {
+        let unchanged = self.source.get(range.clone()) == Some(text);
+        let mut offset = range.start;
+        while text.len() > MAX_CHUNK_CHARS {
+            let split = text.floor_char_boundary(MAX_CHUNK_CHARS);
+            let (piece, rest) = text.split_at(split);
+            let piece_range = if unchanged {
+                offset..offset + split
+            } else {
+                range.clone()
+            };
+            self.append_piece(piece, piece_range);
+            self.flush();
+            self.chunk_ordinal += 1;
+            offset += split;
+            text = rest;
+        }
+        let remaining_range = if unchanged { offset..range.end } else { range };
+        self.append_piece(text, remaining_range);
+    }
+
+    fn append_piece(&mut self, text: &str, range: Range<usize>) {
         self.split_if_full(text.len());
         self.buf.push_str(text);
         match &mut self.source_range {
@@ -422,6 +445,57 @@ mod tests {
         assert_eq!(docs.len(), 2);
         assert_eq!(docs[1].text, "second");
         assert_eq!(docs[1].source_span.expect("source span").start_line, 2);
+    }
+
+    #[test]
+    fn oversized_single_event_is_split_at_char_boundaries() {
+        // One paragraph, one Text event, 6000 bytes of multibyte text:
+        // larger than MAX_CHUNK_CHARS and impossible to cut on a block
+        // boundary.
+        let text = format!("# Big\n\n{}\n", "\u{e4}".repeat(3_000));
+        let docs = chunks(&text);
+        assert!(
+            docs.len() >= 2,
+            "expected a split, got {} chunks",
+            docs.len()
+        );
+        for doc in &docs {
+            assert!(
+                doc.text.len() <= MAX_CHUNK_CHARS,
+                "chunk is {} bytes",
+                doc.text.len()
+            );
+            assert_eq!(doc.section_path, vec!["Big"]);
+            assert!(
+                doc.text.chars().all(|c| c == '\u{e4}'),
+                "split mid-character"
+            );
+        }
+        // Splitting is deterministic: same input, same ids.
+        let again = chunks(&text);
+        assert_eq!(docs, again);
+    }
+
+    #[test]
+    fn oversized_ascii_event_is_split() {
+        let text = format!("# Big\n\n{}\n", "a".repeat(9_000));
+        let docs = chunks(&text);
+        assert!(docs.len() >= 2, "got {} chunks", docs.len());
+        for doc in &docs {
+            assert!(
+                doc.text.len() <= MAX_CHUNK_CHARS + 3,
+                "chunk is {} bytes",
+                doc.text.len()
+            );
+        }
+        let ids: HashSet<&_> = docs.iter().map(|d| &d.id).collect();
+        assert_eq!(ids.len(), docs.len(), "split chunks must have unique ids");
+        let first = docs[0].source_span.expect("first span");
+        let second = docs[1].source_span.expect("second span");
+        assert_eq!(
+            (first.end_line, first.end_col),
+            (second.start_line, second.start_col)
+        );
     }
 
     #[test]
